@@ -1,8 +1,56 @@
 diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
-index 07df8216..f8ac7e6e 100644
+index 07df8216..6a9fdde4 100644
 --- a/runtime/ppu/ppu_fs.cpp
 +++ b/runtime/ppu/ppu_fs.cpp
-@@ -1090,6 +1090,110 @@ static void cellFsAioWrite(ppu_context* ctx)
+@@ -137,7 +137,47 @@ extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+ 
+ /* Translate a guest path to a host path under ppu_vfs_root. Known PS3 mount
+  * prefixes are stripped; the rest is appended to the root. */
++/* The Xbox 360's FATX takes names of at most 42 characters, so a converter that stages a title for xsdk stores a
++ * longer one as its first 33 characters, '_' and the FNV-1a 32 of the whole name in hex (journey360's 360convert: its
++ * sound streams such as AncestorAmbienceFromSummitPeak-QuadLoop1.xvag). When a path has such a component and the
++ * file isn't there under its own name, the shortened one is used. */
++static void fatx_short_names(char* path, size_t cap)
++{
++    char tmp[1024];
++    size_t o = 0;
++    int changed = 0;
++    for (const char* c = path; *c && o + 1 < sizeof tmp;) {
++        const char* e = strchr(c, '/');
++        const size_t n = e ? (size_t)(e - c) : strlen(c);
++        if (n > 42) {
++            uint32_t h = 2166136261u;
++            for (size_t i = 0; i < n; i++) h = (h ^ (uint8_t)c[i]) * 16777619u;
++            if (o + 42 + 1 >= sizeof tmp) return;
++            memcpy(tmp + o, c, 33);
++            snprintf(tmp + o + 33, sizeof tmp - o - 33, "_%08x", h);
++            o += 42;
++            changed = 1;
++        } else {
++            if (o + n + 1 >= sizeof tmp) return;
++            memcpy(tmp + o, c, n);
++            o += n;
++        }
++        if (!e) break;
++        tmp[o++] = '/';
++        c = e + 1;
++    }
++    tmp[o] = 0;
++    if (changed && access(path, F_OK) != 0 && o < cap) memcpy(path, tmp, o + 1);
++}
++
++static void host_path_long(char* out, size_t cap, const char* guest);
+ static void host_path(char* out, size_t cap, const char* guest)
++{
++    host_path_long(out, cap, guest);
++    fatx_short_names(out, cap);
++}
++
++static void host_path_long(char* out, size_t cap, const char* guest)
+ {
+     const char* rel = guest;
+     /* /dev_hdd0 overlays the installed game-update dir (a disc title patched to
+@@ -1090,6 +1130,110 @@ static void cellFsAioWrite(ppu_context* ctx)
                                   (uint64_t)(int64_t)id, (uint64_t)n, 0, 0, 0, 0);
  }
  
@@ -113,7 +161,7 @@ index 07df8216..f8ac7e6e 100644
  extern "C" void ppu_fs_register(void)
  {
      ps3_hle_register_ctx(ps3_compute_nid("cellFsOpen"),     "cellFsOpen",     cellFsOpen);
-@@ -1122,6 +1226,14 @@ extern "C" void ppu_fs_register(void)
+@@ -1122,6 +1266,14 @@ extern "C" void ppu_fs_register(void)
                           "cellFsAllocateFileAreaWithoutZeroFill", cellFsAllocateFileAreaWithoutZeroFill);
      /* AIO by literal import NID -- ps3_compute_nid() of the friendly name does
       * not match the exported symbols. */

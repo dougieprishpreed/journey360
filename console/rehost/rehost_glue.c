@@ -186,6 +186,12 @@ static void rh_probe_hit(int index, ppu_context* c, uint32_t caller)
     if (index >= 8) {   /* plain hit counters: r3-r6 for the first few, a count every 256 */
         static unsigned long long nh[PROBE_MAX];
         const unsigned long long n = ++nh[index];
+        if (s_probe_site(index) == 0x002D8F94u && n <= 6) {   /* journey360: the texture object's IsA slot */
+            const uint32_t o = (uint32_t)c->gpr[4], vt = vm_read32(o), opd = vm_read32(vt + 4);
+            fprintf(stderr, "[probe] tex obj 0x%08X vt 0x%08X slot1 opd 0x%08X code 0x%08X; type 0xEA2A80: %08X %08X %08X %08X\n",
+                    o, vt, opd, vm_read32(opd), vm_read32(0xEA2A80), vm_read32(0xEA2A84), vm_read32(0xEA2A88),
+                    vm_read32(0xEA2A8C));
+        }
         if (n <= 6 || (n & 255) == 0)
             fprintf(stderr, "[probe] #%d 0x%08X hit %llu: r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X lr 0x%08X\n", index,
                     s_probe_site(index), n, (uint32_t)c->gpr[3], (uint32_t)c->gpr[4], (uint32_t)c->gpr[5],
@@ -210,9 +216,113 @@ static void rh_probe_hit(int index, ppu_context* c, uint32_t caller)
     }
     if (index == 6) {   /* 0x2C7E50, the per-frame walk: a non-null slot (r3), node+i (r4), its flag 0x28 (r5) */
         static unsigned long long cnt[4], n6;
+        static int scanned;
         const uint32_t ni = (uint32_t)c->gpr[4];
         const int f28 = (int)(c->gpr[5] & 0xFF) != 0, f2e = vm_read8(ni + 0x2e) != 0;
         pthread_mutex_lock(&lock);
+#ifndef F360_XSDK
+        /* Once: who holds a pointer to this slot's release flag (node+0x2E+i), or to the node or the slot's buffer?
+         * Readable mappings below 4 GB, from /proc/self/maps (test host only). */
+        if (f28 && !f2e && scanned++ == 8) {
+            const uint32_t want[3] = { ni + 0x2e, ni, (uint32_t)c->gpr[3] };
+            static const char* what[3] = { "flag", "node+i", "buffer" };
+            FILE* m = fopen("/proc/self/maps", "r");
+            char line[512];
+            unsigned hits = 0;
+            fprintf(stderr, "[tex] scan for 0x%08X (flag) 0x%08X (node+i) 0x%08X (buffer)\n", want[0], want[1], want[2]);
+            while (m && fgets(line, sizeof line, m)) {
+                unsigned long lo, hi; char perm[8];
+                if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perm) != 3 || perm[0] != 'r' || hi > 0x100000000ul) continue;
+                for (unsigned long a = lo; a + 4 <= hi && hits < 40; a += 4) {
+                    const uint32_t v = *(const uint32_t*)(uintptr_t)a;
+                    for (int k = 0; k < 3; k++) if (v == want[k] && v) {
+                        const uint32_t g = (uint32_t)a;
+                        fprintf(stderr, "[tex]   %s at 0x%08X: %08X %08X %08X %08X | %08X %08X %08X %08X\n", what[k], g,
+                                vm_read32(g - 16), vm_read32(g - 12), vm_read32(g - 8), vm_read32(g - 4), vm_read32(g),
+                                vm_read32(g + 4), vm_read32(g + 8), vm_read32(g + 12));
+                        hits++;
+                    }
+                }
+            }
+            if (m) fclose(m);
+            /* the records around the first heap hit, 0x20 apart: back to the array's start (a record whose +0x10 isn't a
+             * heap pointer), then pointers to that start */
+            {
+                uint32_t r0 = 0;
+                m = fopen("/proc/self/maps", "r");
+                while (m && fgets(line, sizeof line, m) && !r0) {
+                    unsigned long lo, hi; char perm[8];
+                    if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perm) != 3 || perm[0] != 'r' || lo >= 0x40000000ul || hi <= 0x10000000ul) continue;
+                    if (lo < 0x10000000ul) lo = 0x10000000ul;
+                    if (hi > 0x40000000ul) hi = 0x40000000ul;
+                    for (unsigned long a = lo; a + 4 <= hi; a += 4)
+                        if (*(const uint32_t*)(uintptr_t)a == want[0]) { r0 = (uint32_t)a - 0x10; break; }
+                }
+                if (m) fclose(m);
+                if (r0) {
+                    for (int k = -6; k <= 3; k++) {
+                        const uint32_t g = r0 + k * 0x20;
+                        fprintf(stderr, "[tex]   rec%+d 0x%08X: %08X %08X %08X %08X %08X %08X %08X %08X\n", k, g, vm_read32(g),
+                                vm_read32(g + 4), vm_read32(g + 8), vm_read32(g + 12), vm_read32(g + 16), vm_read32(g + 20),
+                                vm_read32(g + 24), vm_read32(g + 28));
+                    }
+                    {   /* one pass: anything pointing at a record boundary within 64 records of it */
+                        const uint32_t lo_t = r0 - 64 * 0x20, hi_t = r0 + 64 * 0x20;
+                        FILE* m2 = fopen("/proc/self/maps", "r");
+                        unsigned found = 0;
+                        while (m2 && fgets(line, sizeof line, m2) && found < 30) {
+                            unsigned long lo, hi; char perm[8];
+                            if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perm) != 3 || perm[0] != 'r' || lo >= 0x100000000ul) continue;
+                            if (hi > 0x100000000ul) hi = 0x100000000ul;
+                            for (unsigned long a = lo; a + 4 <= hi && found < 30; a += 4) {
+                                const uint32_t v = *(const uint32_t*)(uintptr_t)a;
+                                if (v >= lo_t && v <= hi_t && ((v - r0) & 0x1F) == 0 && (a < 0x0FE00000ul || a >= 0x10000000ul) &&
+                                    (a < lo_t || a > hi_t + 0x20)) {
+                                    const uint32_t g = (uint32_t)a;
+                                    fprintf(stderr, "[tex]   ->rec%+d (0x%08X) at 0x%08X: %08X %08X %08X %08X | %08X %08X %08X %08X\n",
+                                            (int)((int32_t)(v - r0) / 0x20), v, g, vm_read32(g - 16), vm_read32(g - 12),
+                                            vm_read32(g - 8), vm_read32(g - 4), vm_read32(g), vm_read32(g + 4), vm_read32(g + 8),
+                                            vm_read32(g + 12));
+                                    found++;
+                                }
+                            }
+                        }
+                        if (m2) fclose(m2);
+                    }
+                }
+            }
+            /* second level: pointers into the 0x40 bytes before each heap hit (the records holding them) */
+            uint32_t rec[16]; unsigned nrec = 0;
+            m = fopen("/proc/self/maps", "r");
+            while (m && fgets(line, sizeof line, m)) {
+                unsigned long lo, hi; char perm[8];
+                if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perm) != 3 || perm[0] != 'r' || hi > 0x100000000ul) continue;
+                for (unsigned long a = lo; a + 4 <= hi; a += 4) {
+                    const uint32_t v = *(const uint32_t*)(uintptr_t)a;
+                    if (v == want[0] && (a < 0x0FE00000ul || a >= 0x10000000ul) && a < 0x40000000ul && nrec < 16)
+                        rec[nrec++] = (uint32_t)a;
+                }
+            }
+            if (m) { rewind(m); }
+            hits = 0;
+            while (m && fgets(line, sizeof line, m)) {
+                unsigned long lo, hi; char perm[8];
+                if (sscanf(line, "%lx-%lx %7s", &lo, &hi, perm) != 3 || perm[0] != 'r' || hi > 0x100000000ul) continue;
+                for (unsigned long a = lo; a + 4 <= hi && hits < 40; a += 4) {
+                    const uint32_t v = *(const uint32_t*)(uintptr_t)a;
+                    for (unsigned k = 0; k < nrec; k++) if (v <= rec[k] && rec[k] - v < 0x40 && v > 0x10000) {
+                        const uint32_t g = (uint32_t)a;
+                        fprintf(stderr, "[tex]   ->rec 0x%08X (+0x%X) at 0x%08X: %08X %08X %08X %08X | %08X %08X %08X %08X\n",
+                                v, rec[k] - v, g, vm_read32(g - 16), vm_read32(g - 12), vm_read32(g - 8), vm_read32(g - 4),
+                                vm_read32(g), vm_read32(g + 4), vm_read32(g + 8), vm_read32(g + 12));
+                        hits++;
+                        break;
+                    }
+                }
+            }
+            if (m) fclose(m);
+        }
+#endif
         cnt[f28 * 2 + f2e]++;
         if ((++n6 & 4095) == 0)
             fprintf(stderr, "[tex] walk: slots seen %llu: loaded+released %llu, loaded only %llu, released only %llu, neither %llu\n",
