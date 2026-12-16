@@ -1,0 +1,191 @@
+# journey360 console build (from forever360): the game's own PowerPC code re-hosted from the user's EBOOT,
+# ps3recomp's firmware layer (HLE) compiled for a big-endian host, the game's SPU programs lifted to C.
+#   platforms: linux64 (ppc64 BE test host under qemu-ppc64, cmake/ppc64-linux.cmake), xsdk (the console)
+# Game-derived inputs (the lifted SPU code, the re-host patch list) come from work/ and are never committed.
+cmake_minimum_required(VERSION 3.20)
+project(journey360_console C CXX ASM)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
+# The runtime was written for x86 hosts: signed char, as there. No counted (bdnz) loops: the xsdk toolchain's GCC
+# 15.3 gets the "runs once" guard of some wrong (Cuphead360, Spire360, crab360, isaac360 all hit it).
+add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fsigned-char;-fno-branch-count-reg>")
+# The test host compiles for the Cell PPU too, so it runs the console's VMX paths (u128's vector view and the SPU
+# helpers' VMX forms, runtime/spu/spu_helpers_vmx.h); its default target has no AltiVec.
+if(F360_PLATFORM STREQUAL "linux64")
+    add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-mcpu=cell>")
+endif()
+if(F360_PLATFORM STREQUAL "xsdk")
+    # Titles run in 32-bit mode, where a record form sets CR0 from the low word: GCC still uses them for some
+    # 64-bit values (`mr. r7,r5; bge` on a long). Cuphead360's launcher compiles to assembly and puts a full-width
+    # compare after each one (tools/xsdk/record_forms.py; a change to it needs a clean build).
+    set(CMAKE_C_COMPILER_LAUNCHER python3 "${CMAKE_CURRENT_SOURCE_DIR}/../tools/xsdk/record_forms.py")
+    set(CMAKE_CXX_COMPILER_LAUNCHER python3 "${CMAKE_CURRENT_SOURCE_DIR}/../tools/xsdk/record_forms.py")
+endif()
+if(NOT DEFINED F360_PLATFORM)
+    message(FATAL_ERROR "Pick a toolchain: -DCMAKE_TOOLCHAIN_FILE=cmake/ppc64-linux.cmake (or the xsdk one)")
+endif()
+get_filename_component(F360_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+set(PS3RECOMP_DIR "${F360_ROOT}/deps/ps3recomp" CACHE PATH "ps3recomp checkout (tools/ps3recomp/patches applied)")
+set(F360_WORK "${F360_ROOT}/work" CACHE PATH "game-derived inputs")
+
+# ---------------------------------------------------------------------------
+# ps3recomp's runtime and firmware libraries, as upstream globs them (its CMakeLists.txt), minus the PC renderers
+# and the per-game lifted-code scaffold (runtime/ppu), which the re-host scaffold replaces.
+# ---------------------------------------------------------------------------
+file(GLOB_RECURSE RT_SOURCES
+    "${PS3RECOMP_DIR}/libs/system/*.c" "${PS3RECOMP_DIR}/libs/filesystem/*.c" "${PS3RECOMP_DIR}/libs/input/*.c"
+    "${PS3RECOMP_DIR}/libs/audio/*.c" "${PS3RECOMP_DIR}/libs/video/*.c" "${PS3RECOMP_DIR}/libs/network/*.c"
+    "${PS3RECOMP_DIR}/libs/spurs/*.c" "${PS3RECOMP_DIR}/libs/sync/*.c" "${PS3RECOMP_DIR}/libs/codec/*.c"
+    "${PS3RECOMP_DIR}/libs/font/*.c" "${PS3RECOMP_DIR}/libs/misc/*.c" "${PS3RECOMP_DIR}/libs/hardware/*.c"
+    "${PS3RECOMP_DIR}/runtime/diag/*.c" "${PS3RECOMP_DIR}/runtime/*.c" "${PS3RECOMP_DIR}/runtime/*.cpp")
+list(FILTER RT_SOURCES EXCLUDE REGEX "/tests/|/runtime/ppu/|/runtime/host/|/spu_dispatch_mt\\.c$")
+list(FILTER RT_SOURCES EXCLUDE REGEX "rsx_vulkan_backend|rsx_d3d12_backend|rsx_metal|rsx_shader_msl|rsx_shader_spirv")
+# The ATRAC3plus decoder (LGPL-2.1, third_party/at3_standalone), as the PC build has it: the game's music and voices
+# are ATRAC3plus streams (cellAtrac). Until the hw10 sweep this was the stub that fails every open, so no stream on
+# the console or the qemu host ever decoded (cellAtracCreateDecoderExt -> API_FAIL). Its bit reader is fixed for a
+# big-endian host (intreadwrite.h); work/besweep/at3_test.cpp decodes a game track the same on x86-64 and ppc64.
+file(GLOB F360_AT3_SOURCES "${PS3RECOMP_DIR}/third_party/at3_standalone/*.cpp")
+list(APPEND RT_SOURCES ${F360_AT3_SOURCES})
+
+if(F360_PLATFORM STREQUAL "xsdk")
+    list(APPEND RT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/platform/compat_xsdk.c")
+endif()
+add_library(f360_rt STATIC ${RT_SOURCES})
+# hw43g: F360_HOT_O3=ON: the FIFO walk's own files at -O3 (more inlining and unrolling in the per-word and per-draw
+# paths) against -O2's smaller code: a console A/B, staged as a second XEX beside the -O2 one.
+option(F360_HOT_O3 "the FIFO walk's files (cellGcmSys, rsx_dispatch, rsx_draw_engine, rsx_be_thread, rsx_vertex_compact) at -O3" OFF)
+if(F360_HOT_O3)
+    foreach(_hot cellGcmSys.c rsx_dispatch.c rsx_draw_engine.c rsx_be_thread.c rsx_vertex_compact.c)
+        set_source_files_properties("${PS3RECOMP_DIR}/libs/video/${_hot}" PROPERTIES COMPILE_OPTIONS "-O3")
+    endforeach()
+endif()
+if(F360_PLATFORM STREQUAL "xsdk")
+    # Headers newlib/xsdk lack (sys/syscall.h, dlfcn.h) and a force-included header of small stand-ins.
+    target_include_directories(f360_rt PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/compat")
+    target_compile_options(f360_rt PUBLIC
+        "$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/compat/f360_xsdk.h>")
+    target_compile_definitions(f360_rt PUBLIC F360_XSDK=1)
+endif()
+target_include_directories(f360_rt PUBLIC
+    "${PS3RECOMP_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/rehost"            # the re-host scaffold's ppu_recomp.h
+    "${PS3RECOMP_DIR}/runtime/ppu" "${PS3RECOMP_DIR}/runtime/spu" "${PS3RECOMP_DIR}/runtime/memory"
+    "${PS3RECOMP_DIR}/runtime/syscalls" "${PS3RECOMP_DIR}/runtime/platform")
+foreach(d system filesystem input audio video network spurs sync codec font misc)
+    target_include_directories(f360_rt PRIVATE "${PS3RECOMP_DIR}/libs/${d}")
+endforeach()
+target_compile_definitions(f360_rt PUBLIC _GNU_SOURCE F360_CONSOLE=1 PS3RECOMP_PAD_NONE PS3RECOMP_AUDIO_NONE
+    F360_SAVEDATA_FIRMWARE_CBRESULT)
+target_compile_options(f360_rt PRIVATE -w -fno-strict-aliasing -fwrapv -O2)
+if(F360_PLATFORM STREQUAL "xsdk")
+    # The renderer: ps3recomp's Vulkan backend in its Xenos mode on vulkan4xenon (tools/xsdk/fetch_deps.sh). The
+    # shaders come converted from the PC build (tools/make_shader_pack.py, then vulkan4xenon's build_shaders.py):
+    # the pack answers HLSL -> SPIR-V, the bundle holds each SPIR-V's Xenos container. Both are game-derived (work/).
+    set(F360_V4X "/opt/journey360-xsdk/deps/vulkan4xenon" CACHE PATH "vulkan4xenon checkout, built")
+    set(F360_SHADERS "${F360_WORK}/shaders/console")
+    target_sources(f360_rt PRIVATE "${PS3RECOMP_DIR}/libs/video/rsx_vulkan_backend.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/platform/shader_pack_xsdk.c"
+        "${F360_SHADERS}/f360_shader_pack.c" "${F360_SHADERS}/f360_bundle.c")
+    target_include_directories(f360_rt PUBLIC "${F360_V4X}/include" "${F360_V4X}/third_party/vulkan-headers/include")
+    # build_console.sh sets it to a V4X_PROFILE=1 build (build-profile/) when run with V4X_PROFILE=1: vulkan4xenon then
+    # logs its submit's stages, the GPU's time and its waits every 10 s.
+    set(F360_V4X_LIB "${F360_V4X}/build/libvulkan4xenon.a" CACHE FILEPATH "the vulkan4xenon library linked")
+    target_link_libraries(f360_rt PUBLIC "${F360_V4X_LIB}")
+endif()
+# Guest memory is identity-mapped (vm_base = 0): never let the compiler assume a vm_base + x pointer isn't null.
+target_compile_options(f360_rt PUBLIC -fno-delete-null-pointer-checks)
+
+# ps3recomp's scaffold files that aren't about running lifted code: the HLE dispatcher, the file system glue and
+# the boot-critical C runtime. They include ppu_recomp.h, which tools/rehost_header.py writes (work/rehost).
+set(F360_SCAFFOLD_REUSED
+    "${PS3RECOMP_DIR}/runtime/ppu/ppu_hle.cpp"
+    "${PS3RECOMP_DIR}/runtime/ppu/ppu_fs.cpp"
+    "${PS3RECOMP_DIR}/runtime/ppu/ppu_sysprx.cpp")
+set(F360_HLE_NIDS "${CMAKE_BINARY_DIR}/ppu_hle_nids.cpp")
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_custom_command(OUTPUT "${F360_HLE_NIDS}"
+    COMMAND "${Python3_EXECUTABLE}" "${PS3RECOMP_DIR}/tools/gen_hle_nids.py" --out "${F360_HLE_NIDS}" --all
+    # The table names every exported HLE function: it is stale the moment a library gains or renames one.
+    DEPENDS "${PS3RECOMP_DIR}/tools/gen_hle_nids.py" ${RT_SOURCES} COMMENT "Generating the HLE NID table")
+
+# The game's lifted SPU code (game-derived, from work/): the embedded SPU programs (work/spu_elf, ps3recomp's
+# PORT_SPU_INPUTS output) and the SPURS jobs (work/spu_jobs, tools/lift_spu_jobs.py). Each image goes through
+# tools/spu_lane_rewrite.py so its halfword and byte lane indexing is right on a big-endian host.
+file(GLOB F360_SPU_IMAGES "${F360_WORK}/spu_elf/*/spu_recomp.c" "${F360_WORK}/spu_jobs/lifted/*/spu_recomp.c")
+set(F360_SPU_SOURCES "")
+foreach(_s IN LISTS F360_SPU_IMAGES)
+    get_filename_component(_d "${_s}" DIRECTORY)
+    get_filename_component(_n "${_d}" NAME)
+    set(_o "${CMAKE_BINARY_DIR}/spu/${_n}/spu_recomp.c")
+    add_custom_command(OUTPUT "${_o}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/spu/${_n}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_d}/spu_recomp.h" "${CMAKE_BINARY_DIR}/spu/${_n}/spu_recomp.h"
+        COMMAND "${Python3_EXECUTABLE}" -I "${F360_ROOT}/tools/spu_lane_rewrite.py" "${_s}" "${_o}"
+        DEPENDS "${_s}" "${F360_ROOT}/tools/spu_lane_rewrite.py")
+    list(APPEND F360_SPU_SOURCES "${_o}")
+endforeach()
+foreach(_r "${F360_WORK}/spu_elf/spu_workloads.c" "${F360_WORK}/spu_jobs/spu_jobs.c")
+    if(EXISTS "${_r}")
+        list(APPEND F360_SPU_SOURCES "${_r}")
+    endif()
+endforeach()
+list(LENGTH F360_SPU_IMAGES _nspu)
+message(STATUS "lifted SPU images: ${_nspu}")
+set_source_files_properties(${F360_SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-w;-fno-strict-aliasing;-fwrapv")
+# hw25: the lifted SPU code's floats as the host's IEEE floats (spu_helpers_vmx.h SPU_VMX_APPROX_FLOAT), as RPCS3 runs
+# SPU code by default: one or two VMX instructions an op instead of the exact SPU forms' 10-25 and a branch. The jobs
+# each frame waits for (images 2, 7, 8) and the sound engine are full of them. work/vmx/spu_vmxa_test.c: within 1 ulp
+# of the exact forms, 2 for a reciprocal square root step. -DF360_SPU_EXACT_FLOAT=ON builds the exact forms.
+option(F360_SPU_EXACT_FLOAT "lifted SPU code with the SPU's exact float rounding" OFF)
+# hw43b: the lifted SPU code's doubles as the host's (spu_helpers_vmx.h SPU_VMX_APPROX_DOUBLE): the sound engine's
+# double routines without five FPU compares and branches a lane. work/vmx/spu_dpa_test.c. ON: the exact forms.
+option(F360_SPU_EXACT_DOUBLE "lifted SPU code with the SPU's exact double NaN and denormal handling" OFF)
+# hw41: F360_SPU_PREF_CHECK=ON (the ppc64 test host): every preferred-word shadow of the lifted code (tools/spu_lifter.py)
+# checked against its register where it is used ([spu-pref] MISMATCH lines). build_console.sh passes the environment's.
+option(F360_SPU_PREF_CHECK "check the lifted SPU code's preferred-word shadows (a test)" OFF)
+set(_f360_spu_defs "")
+if(NOT F360_SPU_EXACT_FLOAT)
+    list(APPEND _f360_spu_defs "SPU_VMX_APPROX_FLOAT=1")
+endif()
+if(NOT F360_SPU_EXACT_DOUBLE)
+    list(APPEND _f360_spu_defs "SPU_VMX_APPROX_DOUBLE=1")
+endif()
+if(F360_SPU_PREF_CHECK)
+    list(APPEND _f360_spu_defs "SPU_PREF_CHECK")
+endif()
+if(_f360_spu_defs)
+    set_source_files_properties(${F360_SPU_SOURCES} PROPERTIES COMPILE_DEFINITIONS "${_f360_spu_defs}")
+endif()
+
+# The re-hosted game: the core, the platform layer and its thunks, the reused scaffold files and the NID table.
+if(F360_PLATFORM STREQUAL "linux64")
+    set(F360_PLATFORM_SOURCES platform/rehost_linux64.c rehost/rehost_linux64.S)
+else()
+    set(F360_PLATFORM_SOURCES platform/rehost_xsdk.c platform/f360_watch.c rehost/rehost_xsdk.S)
+endif()
+add_executable(f360 rehost/rehost_main.c rehost/rehost.c rehost/rehost_glue.c rehost/j360_hle.c ${F360_PLATFORM_SOURCES}
+    ${F360_SCAFFOLD_REUSED} "${F360_HLE_NIDS}" ${F360_SPU_SOURCES})
+target_include_directories(f360 PRIVATE "${F360_WORK}/rehost" rehost)
+if(F360_PLATFORM STREQUAL "linux64")
+    target_link_libraries(f360 PRIVATE f360_rt pthread m)
+else()
+    target_link_libraries(f360 PRIVATE f360_rt)
+    set_source_files_properties(rehost/rehost_xsdk.S PROPERTIES COMPILE_OPTIONS "-Wa,-mregnames")
+    xsdk_add_xex(f360)
+endif()
+target_compile_options(f360 PRIVATE -w -O2)
+if(F360_PLATFORM STREQUAL "linux64")
+    # Static, and linked below 2 GB: the thunks reach every symbol with lis/addi, and descriptors hold 32-bit code
+    # words. 0x40000000 is clear of the guest regions (rehost_main.c).
+    target_link_options(f360 PRIVATE -static -Wl,-Ttext-segment=0x40000000)
+endif()
+
+# Unresolved-symbol census of the runtime without the re-hosted image (linux64 only; xsdk links f360 itself).
+if(F360_PLATFORM STREQUAL "linux64")
+    add_executable(f360_link_probe rehost/link_probe.c ${F360_SCAFFOLD_REUSED} "${F360_HLE_NIDS}")
+    target_include_directories(f360_link_probe PRIVATE "${F360_WORK}/rehost")
+    target_link_libraries(f360_link_probe PRIVATE f360_rt pthread m)
+    target_compile_options(f360_link_probe PRIVATE -w)
+    target_link_options(f360_link_probe PRIVATE -Wl,--unresolved-symbols=report-all -Wl,--warn-unresolved-symbols)
+endif()

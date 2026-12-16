@@ -1,0 +1,34 @@
+diff --git a/src/file.c b/src/file.c
+index 93a6c0b..0ad527d 100644
+--- a/src/file.c
++++ b/src/file.c
+@@ -342,10 +342,21 @@ int close(int fd)
+ 	return NT_SUCCESS(status) ? 0 : fail_with_status("close", fd, status);
+ }
+ 
++// forever360 (patch 0006): each read's and write's buffer just before the kernel takes it. The kernel's own access to
++// a page that is reserved and not committed fails the call rather than faulting into the title's handler, so a
++// title that commits memory on first touch touches the buffer here. The default does nothing.
++__attribute__((weak)) void xsdk_file_buffer_hook(const void *buffer, size_t length_bytes);
++__attribute__((weak)) void xsdk_file_buffer_hook(const void *buffer, size_t length_bytes)
++{
++	(void)buffer;
++	(void)length_bytes;
++}
++
+ static ssize_t read_at(
+ 	const char *call, int fd, const FileSlot *file, void *buffer, size_t length_bytes, uint64_t position)
+ {
+ 	IO_STATUS_BLOCK io_status;
++	xsdk_file_buffer_hook(buffer, length_bytes);
+ 	const NTSTATUS status =
+ 		NtReadFile(file->handle, 0, NULL, NULL, &io_status, buffer, (uint32_t)length_bytes, &position);
+ 	if (status == STATUS_END_OF_FILE)
+@@ -399,6 +410,7 @@ static ssize_t write_at(
+ 	const char *call, int fd, const FileSlot *file, const void *buffer, size_t length_bytes, uint64_t position)
+ {
+ 	IO_STATUS_BLOCK io_status;
++	xsdk_file_buffer_hook(buffer, length_bytes);
+ 	const NTSTATUS status =
+ 		NtWriteFile(file->handle, 0, NULL, NULL, &io_status, buffer, (uint32_t)length_bytes, &position);
+ 	if (!NT_SUCCESS(status))

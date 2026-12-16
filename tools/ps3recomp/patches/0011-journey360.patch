@@ -1,0 +1,201 @@
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index 07df8216..f8ac7e6e 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -1090,6 +1090,110 @@ static void cellFsAioWrite(ppu_context* ctx)
+                                  (uint64_t)(int64_t)id, (uint64_t)n, 0, 0, 0, 0);
+ }
+ 
++
++/* ---- stream reads (cellFsStRead*) ------------------------------------------------------------------------------
++ * The title sets up a ring buffer (cellFsStReadInit), starts a stream at an offset for a size (cellFsStReadStart)
++ * and takes bytes as they arrive (cellFsStRead). Here every read is served at once from the file, at the stream's
++ * own position, so the ring buffer is never used and the data is always "there". journey360: Journey's texture
++ * streamer (SlideShow) reads its .dds files this way; with these NIDs unresolved it saw 0 bytes forever, and its
++ * load failed into "Error loading .../Black.dds" -> ContentErrorDialog BROKEN_EXIT_HDDGAME. */
++struct fs_stream { uint8_t init, started; uint64_t pos, end; uint32_t ring[7]; };
++static fs_stream g_st[FS_MAX];
++static std::mutex g_st_lock;   /* a stream read repositions the fd's FILE and puts it back */
++enum { FS_ST_INITIALIZED = 0x0001, FS_ST_NOT_INITIALIZED = 0x0002, FS_ST_STOP = 0x0100, FS_ST_PROGRESS = 0x0200 };
++
++static void cellFsStReadInit(ppu_context* ctx)
++{
++    int fd = (int)(uint32_t)ctx->gpr[3];
++    uint32_t rb = (uint32_t)ctx->gpr[4];
++    if (!fd_file(fd)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
++    fs_stream& st = g_st[fd];
++    memset(&st, 0, sizeof st);
++    st.init = 1;
++    if (rb) memcpy(st.ring, vm_base + rb, 28);   /* ringbuf_size, block_size, transfer_rate (u64), copy (u32) */
++    { static int n; if (PS3_LOG_FIRST(n, 8))
++        fprintf(stderr, "[fs] stream init fd=%d (%s)\n", fd, g_fd_path[fd]); }
++    ctx->gpr[3] = CELL_OK;
++}
++static void cellFsStReadFinish(ppu_context* ctx)
++{
++    int fd = (int)(uint32_t)ctx->gpr[3];
++    if (!fd_file(fd)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
++    memset(&g_st[fd], 0, sizeof g_st[fd]);
++    ctx->gpr[3] = CELL_OK;
++}
++static void cellFsStReadStart(ppu_context* ctx)
++{
++    int fd = (int)(uint32_t)ctx->gpr[3];
++    uint64_t off = ctx->gpr[4], size = ctx->gpr[5];
++    FILE* f = fd_file(fd);
++    if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
++    fs_stream& st = g_st[fd];
++    st.init = 1; st.started = 1; st.pos = off;
++    std::lock_guard<std::mutex> hold(g_st_lock);
++    const int64_t here = FS_TELL64(f);
++    FS_SEEK64(f, 0, SEEK_END);
++    const uint64_t fsize = (uint64_t)FS_TELL64(f);
++    FS_SEEK64(f, here, SEEK_SET);
++    st.end = (size && off + size < fsize) ? off + size : fsize;
++    ctx->gpr[3] = CELL_OK;
++}
++static void cellFsStReadStop(ppu_context* ctx)
++{
++    int fd = (int)(uint32_t)ctx->gpr[3];
++    if (!fd_file(fd)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
++    g_st[fd].started = 0;
++    ctx->gpr[3] = CELL_OK;
++}
++static void cellFsStRead(ppu_context* ctx)
++{
++    int fd = (int)(uint32_t)ctx->gpr[3];
++    uint32_t buf = (uint32_t)ctx->gpr[4];
++    uint64_t size = ctx->gpr[5];
++    uint32_t rsize_ptr = (uint32_t)ctx->gpr[6];
++    FILE* f = fd_file(fd);
++    if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
++    fs_stream& st = g_st[fd];
++    uint64_t want = st.pos < st.end ? st.end - st.pos : 0;
++    if (want > size) want = size;
++    size_t n = 0;
++    if (want) {
++        fs_prefault(buf, want);
++        std::lock_guard<std::mutex> hold(g_st_lock);
++        const int64_t here = FS_TELL64(f);
++        FS_SEEK64(f, (int64_t)st.pos, SEEK_SET);
++        n = fread(vm_base + buf, 1, (size_t)want, f);
++        FS_SEEK64(f, here, SEEK_SET);
++        g_fd_dir[fd] = 0;
++        st.pos += n;
++    }
++    { static int k; if (PS3_LOG_FIRST(k, 16))
++        fprintf(stderr, "[fs] stream read fd=%d want=%llu -> %zu (left %llu)\n", fd, (unsigned long long)size, n,
++                (unsigned long long)(st.end - st.pos)); }
++    if (rsize_ptr) vm_write64(rsize_ptr, n);
++    ctx->gpr[3] = CELL_OK;
++}
++static void cellFsStReadGetStatus(ppu_context* ctx)
++{
++    int fd = (int)(uint32_t)ctx->gpr[3];
++    uint32_t sp = (uint32_t)ctx->gpr[4];
++    if (!fd_file(fd)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
++    const fs_stream& st = g_st[fd];
++    uint64_t v = !st.init ? FS_ST_NOT_INITIALIZED
++               : FS_ST_INITIALIZED | ((st.started && st.pos < st.end) ? FS_ST_PROGRESS : FS_ST_STOP);
++    if (sp) vm_write64(sp, v);
++    ctx->gpr[3] = CELL_OK;
++}
++static void cellFsStReadGetRingBuf(ppu_context* ctx)
++{
++    int fd = (int)(uint32_t)ctx->gpr[3];
++    uint32_t rb = (uint32_t)ctx->gpr[4];
++    if (!fd_file(fd)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
++    if (rb) memcpy(vm_base + rb, g_st[fd].ring, 28);
++    ctx->gpr[3] = CELL_OK;
++}
++static void cellFsStReadWait(ppu_context* ctx) { ctx->gpr[3] = CELL_OK; }   /* the data is always there */
++
+ extern "C" void ppu_fs_register(void)
+ {
+     ps3_hle_register_ctx(ps3_compute_nid("cellFsOpen"),     "cellFsOpen",     cellFsOpen);
+@@ -1122,6 +1226,14 @@ extern "C" void ppu_fs_register(void)
+                          "cellFsAllocateFileAreaWithoutZeroFill", cellFsAllocateFileAreaWithoutZeroFill);
+     /* AIO by literal import NID -- ps3_compute_nid() of the friendly name does
+      * not match the exported symbols. */
++    ps3_hle_register_ctx(ps3_compute_nid("cellFsStReadInit"),      "cellFsStReadInit",      cellFsStReadInit);
++    ps3_hle_register_ctx(ps3_compute_nid("cellFsStReadFinish"),    "cellFsStReadFinish",    cellFsStReadFinish);
++    ps3_hle_register_ctx(ps3_compute_nid("cellFsStReadStart"),     "cellFsStReadStart",     cellFsStReadStart);
++    ps3_hle_register_ctx(ps3_compute_nid("cellFsStReadStop"),      "cellFsStReadStop",      cellFsStReadStop);
++    ps3_hle_register_ctx(ps3_compute_nid("cellFsStRead"),          "cellFsStRead",          cellFsStRead);
++    ps3_hle_register_ctx(ps3_compute_nid("cellFsStReadGetStatus"), "cellFsStReadGetStatus", cellFsStReadGetStatus);
++    ps3_hle_register_ctx(ps3_compute_nid("cellFsStReadGetRingBuf"),"cellFsStReadGetRingBuf",cellFsStReadGetRingBuf);
++    ps3_hle_register_ctx(ps3_compute_nid("cellFsStReadWait"),      "cellFsStReadWait",      cellFsStReadWait);
+     ps3_hle_register_ctx(0xDB869F20u, "cellFsAioInit",   cellFsAioInit);
+     ps3_hle_register_ctx(0x9F951810u, "cellFsAioFinish", cellFsAioFinish);
+     ps3_hle_register_ctx(0xC1C507E7u, "cellFsAioRead",   cellFsAioRead);
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index d3a3686c..c324632a 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -62,7 +62,7 @@ uint64_t spu_workload_fingerprint(const void* data, size_t n)
+ /* ---- registry ---------------------------------------------------------- */
+ 
+ #ifndef SPU_WORKLOAD_MAX
+-#define SPU_WORKLOAD_MAX 256
++#define SPU_WORKLOAD_MAX 1024   /* journey360: 118 lifted images, 336 registrations */
+ #endif
+ 
+ typedef struct {
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index 818450aa..547b75a6 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -100,11 +100,13 @@ static int64_t sys_tty_write(ppu_context* ctx)
+                       fprintf(stderr, "[TTY_BT] \"%.70s\" tid=%llu cia=0x%08X lr=0x%08X chain:",
+                               tmp, (unsigned long long)ctx->thread_id,
+                               (uint32_t)ctx->cia, (uint32_t)ctx->lr);
+-                      for (int i = 0; i < 24 && sp && sp < 0x10000000u; i++) {
+-                          uint32_t nsp; memcpy(&nsp, vm_base + sp, 4);
++                      /* journey360: the PS3's frames are 64-bit (back chain at sp+0, LR at +16, each a doubleword:
++                       * the address is the low word) and thread stacks may sit anywhere in guest memory. */
++                      for (int i = 0; i < 24 && sp; i++) {
++                          uint32_t nsp; memcpy(&nsp, vm_base + sp + 4, 4);
+                           nsp = ((nsp>>24)&0xFF)|((nsp>>8)&0xFF00)|((nsp<<8)&0xFF0000)|((nsp<<24)&0xFF000000);
+-                          if (nsp <= sp || nsp >= 0x10000000u) break;
+-                          uint32_t lr; memcpy(&lr, vm_base + nsp + 0x10, 4);
++                          if (nsp <= sp || nsp - sp > 0x100000u) break;
++                          uint32_t lr; memcpy(&lr, vm_base + nsp + 0x14, 4);
+                           lr = ((lr>>24)&0xFF)|((lr>>8)&0xFF00)|((lr<<8)&0xFF0000)|((lr<<24)&0xFF000000);
+                           fprintf(stderr, " %08X", lr); sp = nsp;
+                       }
+diff --git a/tools/spu_program_pipeline.py b/tools/spu_program_pipeline.py
+index 36cbc240..8e789fdd 100644
+--- a/tools/spu_program_pipeline.py
++++ b/tools/spu_program_pipeline.py
+@@ -203,21 +203,28 @@ def build_programs(args, registry_writer):
+                     raise ValueError('lifter failed; see ' + name + '/lift.log')
+                 diagnostics = json.loads((outdir / 'lift.json').read_text())
+                 program['diagnostics'] = diagnostics
+-                if diagnostics['unsupported']:
++                # journey360: `.word` is data inside an executable range (an assert's strings after the code, as in
++                # Journey's Edge PostTask): spu_unsupported() runs only if it is ever executed, so it is no reason to
++                # drop the whole program. Any real unsupported instruction still is.
++                if {k: v for k, v in diagnostics['unsupported'].items() if k != '.word'}:
+                     raise ValueError('unsupported instructions emitted by lifter')
+                 starts = {s for s, _ in diagnostics['functions']}
+                 if info['entry'] not in starts:
+                     raise ValueError('lifter did not generate the ELF entry')
+                 if any(not any(a <= s < e <= b for a, b in ranges) for s, e in diagnostics['functions']):
+                     raise ValueError('generated function extends beyond executable ranges')
+-                if (set(diagnostics['call_targets']) | set(diagnostics['branch_targets'])) - starts:
++                # journey360: a "branch" decoded from data words inside an executable range (see above) can name an
++                # address outside every executable range; only targets inside them must have entries.
++                if {t for t in (set(diagnostics['call_targets']) | set(diagnostics['branch_targets']))
++                        if any(a <= t < b for a, b in ranges)} - starts:
+                     raise ValueError('direct branch/call targets lack generated function entries')
+                 for filename in ['spu_recomp.c', 'spu_recomp.h']:
+                     if not (outdir / filename).is_file():
+                         raise ValueError('lifter output missing ' + filename)
+                     debase_includes(str(outdir / filename))
+                 expected = f"{prefix}spu_func_{info['entry']:08X}("
+-                if '/* TODO spu:' in (outdir / 'spu_recomp.c').read_text():
++                if any('/* TODO spu:' in l and '/* TODO spu: .word ' not in l
++                       for l in (outdir / 'spu_recomp.c').read_text().splitlines()):
+                     raise ValueError('unresolved instruction or branch emitted by lifter')
+                 if expected not in (outdir / 'spu_recomp.h').read_text():
+                     raise ValueError('generated header is missing entry symbol')

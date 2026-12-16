@@ -1,0 +1,91 @@
+diff --git a/libs/video/rsx_d3d12_backend.c b/libs/video/rsx_d3d12_backend.c
+index 854739e7..d6190cfc 100644
+--- a/libs/video/rsx_d3d12_backend.c
++++ b/libs/video/rsx_d3d12_backend.c
+@@ -692,6 +692,22 @@ static HWND create_window(u32 width, u32 height, const char* title)
+ 
+     /* Keep the display awake (see rsx_null_backend.c). */
+     SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
++    /* forever360: PS3RECOMP_HIDDEN_WINDOW=1 for unattended test runs on a PC someone is using: the window is shown
++     * off-screen without activation and stays out of the taskbar, so it never takes keyboard focus, and presents
++     * still run as they would on screen. */
++    const char* hidden = getenv("PS3RECOMP_HIDDEN_WINDOW");
++    if (hidden && *hidden && *hidden != '0') {
++        HWND hwnd = CreateWindowExA(
++            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "ps3recomp_d3d12",
++            title ? title : "ps3recomp (D3D12)",
++            WS_OVERLAPPEDWINDOW,
++            -32000, -32000,
++            wr.right - wr.left, wr.bottom - wr.top,
++            NULL, NULL, GetModuleHandle(NULL), NULL);
++        if (hwnd)
++            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
++        return hwnd;
++    }
+     return CreateWindowExA(
+         0, "ps3recomp_d3d12",
+         title ? title : "ps3recomp (D3D12)",
+diff --git a/libs/video/rsx_null_backend.c b/libs/video/rsx_null_backend.c
+index 32e8a959..372b54fc 100644
+--- a/libs/video/rsx_null_backend.c
++++ b/libs/video/rsx_null_backend.c
+@@ -251,6 +251,19 @@ int rsx_null_backend_init(u32 width, u32 height, const char* title)
+     RECT wr = {0, 0, (LONG)width, (LONG)height};
+     AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
+ 
++    /* forever360: PS3RECOMP_HIDDEN_WINDOW=1 shows the window off-screen without activation (rsx_d3d12_backend.c). */
++    const char* hidden = getenv("PS3RECOMP_HIDDEN_WINDOW");
++    if (hidden && *hidden && *hidden != '0') {
++        s_state.hwnd = CreateWindowExA(
++            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, "ps3recomp_null",
++            title ? title : "ps3recomp",
++            WS_OVERLAPPEDWINDOW,
++            -32000, -32000,
++            wr.right - wr.left, wr.bottom - wr.top,
++            NULL, NULL, GetModuleHandle(NULL), NULL);
++        if (s_state.hwnd)
++            ShowWindow(s_state.hwnd, SW_SHOWNOACTIVATE);
++    } else
+     s_state.hwnd = CreateWindowExA(
+         0, "ps3recomp_null",
+         title ? title : "ps3recomp",
+@@ -450,12 +463,28 @@ static u32 colour_of(const float c[4])
+             (u32)(b * 255.0f + 0.5f);
+ }
+ 
++/* forever360: F360_TEX_LOG=2, a bound texture hashed as the PC's draw engine hashes it (rsx_texture_hash_log), so the
++ * big-endian test host's guest bytes can be compared with the PC's. 2D only, as the engine logs them. No vm_base
++ * check: the re-host's vm_base is NULL (an identity map, vm.h). */
++static void texlog_hash(const rsx_texture_state* t)
++{
++    if (!t || !(t->control0 & 0x80000000u) || !t->offset || (t->format & 4u) || ((t->format >> 4) & 0xFu) == 3u)
++        return;
++    const int local = (t->format & 3u) == 1u;
++    const u32 ea = cellGcmResolveLocated(local, t->offset);
++    if (ea == 0xFFFFFFFFu) return;
++    rsx_texture_hash_log("null", local ? 0u : 1u /* RSX_LOCATION_LOCAL, _MAIN */, t->offset, vm_base + ea,
++                         (t->format >> 8) & 0xFFu, (t->image_rect >> 16) & 0xFFFFu, t->image_rect & 0xFFFFu,
++                         t->format >> 16, t->control3 & 0xFFFFFu);
++}
++
+ /* Decode the bound guest texture once, through the same rsx_texture_layout /
+  * rsx_texture_decode the D3D12 backend uses. Only unit 0 is kept: this exists
+  * to check that path produces the right pixels, not to be a texture cache. */
+ static void nullsw_bind_texture(void* ud, u32 unit, const rsx_texture_state* t)
+ {
+     (void)ud;
++    texlog_hash(t);   /* forever360: F360_TEX_LOG=2 */
+     if (unit != 0 || !t) return;
+ 
+     /* CONTROL0 bit 31 is the unit enable. A disabled unit unbinds. */
+@@ -732,4 +761,10 @@ u32 rsx_null_backend_readback_center(void)
+ 
+ u32 rsx_null_backend_guest_draws(void) { return 0; }
+ 
++/* forever360: the re-host on the big-endian test host draws nothing; F360_TEX_LOG=2 installs a backend that only
++ * takes texture binds and hashes them (texlog_hash). Every other call rsx_commands makes is guarded. */
++static void texlog_bind(void* ud, u32 unit, const rsx_texture_state* t) { (void)ud; (void)unit; texlog_hash(t); }
++static rsx_backend s_texlog_backend = { .bind_texture = texlog_bind };
++void rsx_texlog_backend_install(void) { rsx_set_backend(&s_texlog_backend); }
++
+ #endif /* _WIN32 */

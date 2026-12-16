@@ -1,0 +1,186 @@
+forever360 (hw33): the log through a ring in memory that the title pumps to the file, so no thread that logs waits
+on the drive. hw32: a synchronous write a line (and a write per printf piece through unbuffered stderr) cost the
+renderer ~400 ms a pass line and stopped the level's first frame; the flusher could not flush past the lock.
+
+--- a/include/xsdk/log.h
++++ b/include/xsdk/log.h
+@@ -28,6 +28,12 @@
+ uint32_t xsdk_log_lines(void);
+ uint32_t xsdk_log_lock_owner(void);
+ bool xsdk_log_try_flush(void);
++// forever360 (hw33): from here on the file's lines go through a ring in memory of `bytes` (rounded up to a power of
++// two, at least 64 KB) that xsdk_log_pump writes to the file, so a thread that logs never waits on the drive. The
++// title must pump (xsdk_log_flush, xsdk_log_try_flush and xsdk_log_close do too); a full ring drops lines. False when
++// there's no memory for it: lines go straight to the file, as before.
++bool xsdk_log_ring_start(size_t bytes);
++void xsdk_log_pump(void);
+ void xsdk_log_close(void);
+ 
+ #ifdef __cplusplus
+--- a/src/log.c
++++ b/src/log.c
+@@ -6,6 +6,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <sys/socket.h>
+ 
+@@ -94,6 +95,20 @@
+ // forever360: lines written, for xsdk_log_lines.
+ static volatile uint32_t log_lines;
+ 
++// forever360 (hw33): the file's lines through a ring in memory, once the title calls xsdk_log_ring_start. A line
++// written straight to the file cost the thread that logged a synchronous write to the drive, ~5 ms while a level
++// streamed from it, and newlib's unbuffered stderr writes a printf a piece at a time: hw32's renderer spent ~400 ms on
++// each of its "pass:" lines (~80 pieces) and the level's first frame never finished. write_line copies into the ring
++// under log_lock; xsdk_log_pump writes what's there in big pieces outside it, under pump_lock (taken before log_lock,
++// never after). A full ring drops lines and counts them, and the pump says how many.
++enum { RING_PIECE_BYTES = 256 * 1024 };
++static char *ring;
++static uint32_t ring_bytes;           // a power of two
++static uint32_t ring_head;            // bytes put in, under log_lock
++static volatile uint32_t ring_tail;   // bytes written out, under pump_lock
++static uint32_t ring_dropped, ring_dropped_said;
++static RTL_CRITICAL_SECTION pump_lock;
++
+ static void write_line(const char *line, size_t length_bytes)
+ {
+ 	__atomic_fetch_add(&log_lines, 1, __ATOMIC_RELAXED);
+@@ -110,6 +125,19 @@
+ 	}
+ 	if (!log_file)
+ 		return;
++	if (ring) {
++		const uint32_t length = (uint32_t)length_bytes;
++		if (ring_head - __atomic_load_n(&ring_tail, __ATOMIC_ACQUIRE) + length > ring_bytes) {
++			ring_dropped++;
++			return;
++		}
++		const uint32_t at = ring_head & (ring_bytes - 1), room = ring_bytes - at;
++		const uint32_t first = length < room ? length : room;
++		memcpy(ring + at, line, first);
++		memcpy(ring, line + first, length - first);
++		__atomic_store_n(&ring_head, ring_head + length, __ATOMIC_RELEASE);
++		return;
++	}
+ 	IO_STATUS_BLOCK io_status;
+ 	(void)NtWriteFile(log_file, 0, NULL, NULL, &io_status, line, (uint32_t)length_bytes, NULL);
+ }
+@@ -145,6 +173,7 @@
+ NTSTATUS xsdk_log_open(void)
+ {
+ 	RtlInitializeCriticalSection(&log_lock);
++	RtlInitializeCriticalSection(&pump_lock);
+ 	// Both before the file, so they get every line, the file's failures among them.
+ 	FILE *const dbgprint = fopen("dbgprint.txt", "r");
+ 	if (dbgprint) {
+@@ -231,14 +260,74 @@
+ 
+ // forever360: what's been written, out of the file system's cache onto the drive. A console that freezes keeps
+ // what the drive had: the cache can hold the last seconds of lines, the ones that say where it stopped.
+-void xsdk_log_flush(void)
++// forever360 (hw33): the ring's bytes to the file; the caller holds pump_lock.
++static void pump_locked(void)
+ {
++	if (!ring || !log_file)
++		return;
++	for (;;) {
++		const uint32_t head = __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE), tail = ring_tail;
++		if (head == tail) {
++			// Read without log_lock: a thread that faulted holding it, logging from the handler, waits on this lock.
++			const uint32_t dropped = __atomic_load_n(&ring_dropped, __ATOMIC_RELAXED);
++			if (dropped == ring_dropped_said)
++				return;
++			ring_dropped_said = dropped;
++			xsdk_log_write("log: %u lines dropped so far, the ring full", (unsigned)dropped);
++			continue;
++		}
++		const uint32_t at = tail & (ring_bytes - 1);
++		uint32_t length = head - tail;
++		if (length > ring_bytes - at)
++			length = ring_bytes - at;
++		if (length > RING_PIECE_BYTES)
++			length = RING_PIECE_BYTES;
++		IO_STATUS_BLOCK io_status;
++		(void)NtWriteFile(log_file, 0, NULL, NULL, &io_status, ring + at, length, NULL);
++		__atomic_store_n(&ring_tail, tail + length, __ATOMIC_RELEASE);
++	}
++}
++
++bool xsdk_log_ring_start(size_t bytes)
++{
++	uint32_t size = 64 * 1024;
++	while (size < bytes && size < (1u << 28))
++		size <<= 1;
++	char *const memory = malloc(size);
++	if (!memory)
++		return false;
++	// Every page touched before the kernel reads one in NtWriteFile (a title committing on first touch, patch 0006).
++	memset(memory, 0, size);
+ 	RtlEnterCriticalSection(&log_lock);
++	const bool started = ring == NULL;
++	if (started) {
++		ring_bytes = size;
++		ring_head = 0;
++		ring_tail = 0;
++		__atomic_store_n(&ring, memory, __ATOMIC_RELEASE);
++	}
++	RtlLeaveCriticalSection(&log_lock);
++	if (!started)
++		free(memory);
++	return true;
++}
++
++void xsdk_log_pump(void)
++{
++	RtlEnterCriticalSection(&pump_lock);
++	pump_locked();
++	RtlLeaveCriticalSection(&pump_lock);
++}
++
++void xsdk_log_flush(void)
++{
++	RtlEnterCriticalSection(&pump_lock);
++	pump_locked();
+ 	if (log_file) {
+ 		IO_STATUS_BLOCK io_status;
+ 		(void)NtFlushBuffersFile(log_file, &io_status);
+ 	}
+-	RtlLeaveCriticalSection(&log_lock);
++	RtlLeaveCriticalSection(&pump_lock);
+ }
+ 
+ uint32_t xsdk_log_lines(void)
+@@ -254,24 +343,28 @@
+ 
+ bool xsdk_log_try_flush(void)
+ {
+-	if (!RtlTryEnterCriticalSection(&log_lock))
++	if (!RtlTryEnterCriticalSection(&pump_lock))
+ 		return false;
++	pump_locked();
+ 	if (log_file) {
+ 		IO_STATUS_BLOCK io_status;
+ 		(void)NtFlushBuffersFile(log_file, &io_status);
+ 	}
+-	RtlLeaveCriticalSection(&log_lock);
++	RtlLeaveCriticalSection(&pump_lock);
+ 	return true;
+ }
+ 
+ void xsdk_log_close(void)
+ {
++	RtlEnterCriticalSection(&pump_lock);
+ 	RtlEnterCriticalSection(&log_lock);
+ 	// The socket stays open for what's logged after; the title's end closes it.
+ 	if (net_failures)
+ 		xsdk_log_write("log: %u of %u lines not sent over the network", (unsigned)net_failures, (unsigned)net_sequence);
++	pump_locked();
+ 	if (log_file)
+ 		(void)NtClose(log_file);
+ 	log_file = 0;
+ 	RtlLeaveCriticalSection(&log_lock);
++	RtlLeaveCriticalSection(&pump_lock);
+ }

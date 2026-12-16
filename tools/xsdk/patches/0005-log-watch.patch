@@ -1,0 +1,62 @@
+forever360: what a watchdog needs from the log without waiting on its lock (hw09): the lines written so far,
+the thread holding the lock, and a flush that gives up when the lock is held.
+
+--- a/include/xsdk/log.h
++++ b/include/xsdk/log.h
+@@ -23,6 +23,11 @@
+ bool xsdk_log_set_dbgprint(bool on);
+ // forever360: the log's file flushed to the drive (a freeze keeps only what the drive has).
+ void xsdk_log_flush(void);
++// forever360: for a watchdog that must not wait on the log: lines written so far, the kernel thread holding the
++// log's lock (0 when free), and a flush that gives up at once when the lock is held.
++uint32_t xsdk_log_lines(void);
++uint32_t xsdk_log_lock_owner(void);
++bool xsdk_log_try_flush(void);
+ void xsdk_log_close(void);
+ 
+ #ifdef __cplusplus
+--- a/src/log.c
++++ b/src/log.c
+@@ -91,8 +91,12 @@
+ 		FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE);
+ }
+ 
++// forever360: lines written, for xsdk_log_lines.
++static volatile uint32_t log_lines;
++
+ static void write_line(const char *line, size_t length_bytes)
+ {
++	__atomic_fetch_add(&log_lines, 1, __ATOMIC_RELAXED);
+ 	if (log_dbgprint)
+ 		(void)DbgPrint("%s", line);
+ 	if (net_fd >= 0) {
+@@ -230,6 +234,29 @@
+ 	RtlLeaveCriticalSection(&log_lock);
+ }
+ 
++uint32_t xsdk_log_lines(void)
++{
++	return __atomic_load_n(&log_lines, __ATOMIC_RELAXED);
++}
++
++// The section's owning thread is its seventh word (xenia:src/xenia/kernel/xboxkrnl/xboxkrnl_rtl.cc:369-376).
++uint32_t xsdk_log_lock_owner(void)
++{
++	return ((volatile const uint32_t *)&log_lock)[6];
++}
++
++bool xsdk_log_try_flush(void)
++{
++	if (!RtlTryEnterCriticalSection(&log_lock))
++		return false;
++	if (log_file) {
++		IO_STATUS_BLOCK io_status;
++		(void)NtFlushBuffersFile(log_file, &io_status);
++	}
++	RtlLeaveCriticalSection(&log_lock);
++	return true;
++}
++
+ void xsdk_log_close(void)
+ {
+ 	RtlEnterCriticalSection(&log_lock);

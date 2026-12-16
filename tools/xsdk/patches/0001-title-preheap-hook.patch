@@ -1,0 +1,23 @@
+--- a/src/start.c
++++ b/src/start.c
+@@ -15,6 +15,11 @@
+ int main(int argc, char **argv);
+ void xsdk_start(void);
+
++// forever360: a title that needs fixed low addresses claims them here. It runs first in xsdk_start, before the first
++// malloc reserves the heap at an address the kernel picks (src/sbrk.c), so it may not use malloc, stdio or the log.
++// Weak: titles without it are unchanged.
++void xsdk_title_preheap(void) __attribute__((weak));
++
+ enum {
+ 	// Xenia gives its command line 1024 bytes (xenia:src/xenia/kernel/xboxkrnl/xboxkrnl_module.cc:194-198).
+ 	COMMAND_LINE_BYTES = 1024,
+@@ -72,6 +77,8 @@
+
+ void xsdk_start(void)
+ {
++	if (xsdk_title_preheap)
++		xsdk_title_preheap();
+ 	xsdk_lock_init();
+ 	xsdk_microcode_init();
+ 	xsdk_pthread_init();

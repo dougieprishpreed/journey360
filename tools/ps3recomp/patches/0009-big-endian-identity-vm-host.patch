@@ -1,0 +1,690 @@
+diff --git a/libs/codec/cellGifDec.c b/libs/codec/cellGifDec.c
+index b3f3a762..9a9187f3 100644
+--- a/libs/codec/cellGifDec.c
++++ b/libs/codec/cellGifDec.c
+@@ -18,6 +18,10 @@
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_write*: guest EA -> host, byte-swapped */
+ #include <stddef.h>   /* offsetof */
+ #include "../guest_struct.h"   /* GUEST_EA, guest_struct_load/store */
++#ifndef VM_READY   /* forever360: vm.h's test, where vm.h isn't included (the re-host's VM has vm_base NULL) */
++extern uint32_t ppu_vm_size;
++#define VM_READY (vm_base != 0 || ppu_vm_size != 0)
++#endif
+ 
+ /* vm_base: base pointer for the PS3 guest address space */
+ extern uint8_t* vm_base;
+@@ -75,7 +79,7 @@ static int gifdec_load_source(GifDecSubState* sub)
+     if (sub->src.srcSelect == CELL_GIFDEC_BUFFER) {
+         /* streamPtr is a 32-bit guest address */
+         u32 guest_addr = (u32)sub->src.streamPtr;
+-        if (!vm_base) {
++        if (!VM_READY) {
+             printf("[cellGifDec] ERROR: vm_base is NULL, cannot translate guest addr 0x%08X\n", guest_addr);
+             return -1;
+         }
+diff --git a/libs/codec/cellJpgDec.c b/libs/codec/cellJpgDec.c
+index 915d0f11..9a645029 100644
+--- a/libs/codec/cellJpgDec.c
++++ b/libs/codec/cellJpgDec.c
+@@ -17,6 +17,10 @@
+ #include <string.h>
+ #include "../../runtime/ppu/ppu_memory.h"   /* vm_write32 (BE store into guest) */
+ #include <stddef.h>   /* offsetof */
++#ifndef VM_READY   /* forever360: vm.h's test, where vm.h isn't included (the re-host's VM has vm_base NULL) */
++extern uint32_t ppu_vm_size;
++#define VM_READY (vm_base != 0 || ppu_vm_size != 0)
++#endif
+ 
+ /* vm_base: base pointer for the PS3 guest address space */
+ extern uint8_t* vm_base;
+@@ -73,7 +77,7 @@ static int jpgdec_load_source(JpgDecSubState* sub)
+     if (sub->src.srcSelect == CELL_JPGDEC_BUFFER) {
+         /* streamPtr is a 32-bit guest address */
+         u32 guest_addr = (u32)sub->src.streamPtr;
+-        if (!vm_base) {
++        if (!VM_READY) {
+             printf("[cellJpgDec] ERROR: vm_base is NULL, cannot translate guest addr 0x%08X\n", guest_addr);
+             return -1;
+         }
+@@ -453,7 +457,7 @@ s32 cellJpgDecDecodeData(CellJpgDecMainHandle mainHandle,
+      * in the guest's output buffer. status is one BE u32 in guest memory. */
+     u32 data_addr     = (u32)(uintptr_t)data;
+     u32 datainfo_addr = (u32)(uintptr_t)dataInfo;
+-    if (!vm_base) return CELL_JPGDEC_ERROR_ARG;
++    if (!VM_READY) return CELL_JPGDEC_ERROR_ARG;
+     u8* data_host = vm_base + data_addr;
+ 
+ #if JPGDEC_HAS_STB
+diff --git a/libs/codec/cellPngDec.c b/libs/codec/cellPngDec.c
+index 99dba53f..bf8dde17 100644
+--- a/libs/codec/cellPngDec.c
++++ b/libs/codec/cellPngDec.c
+@@ -25,6 +25,10 @@ extern uint8_t* vm_base;
+  * e.g. the real CellPngDecSrc.fileName is a char* at +4, not an inline array).
+  * The real SDK <cell/codec/pngdec.h> is the ABI source of truth. */
+ #include "../../runtime/ppu/ppu_memory.h"
++#ifndef VM_READY   /* forever360: vm.h's test, where vm.h isn't included (the re-host's VM has vm_base NULL) */
++extern uint32_t ppu_vm_size;
++#define VM_READY (vm_base != 0 || ppu_vm_size != 0)
++#endif
+ 
+ /* Read a NUL-terminated guest string into a host buffer. */
+ static void vm_read_str(u32 addr, char* dst, size_t cap)
+@@ -104,7 +108,7 @@ static int pngdec_load_source(PngDecSubState* sub)
+     if (sub->src.srcSelect == CELL_PNGDEC_BUFFER) {
+         /* streamPtr is a 32-bit guest address */
+         u32 guest_addr = (u32)sub->src.streamPtr;
+-        if (!vm_base) {
++        if (!VM_READY) {
+             printf("[cellPngDec] ERROR: vm_base is NULL, cannot translate guest addr 0x%08X\n", guest_addr);
+             return -1;
+         }
+diff --git a/libs/filesystem/cellFs.c b/libs/filesystem/cellFs.c
+index 4d916ac7..326056bb 100644
+--- a/libs/filesystem/cellFs.c
++++ b/libs/filesystem/cellFs.c
+@@ -15,6 +15,10 @@
+ #include <errno.h>
+ #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
+ #include "ps3emu/log_first.h"
++#ifndef VM_READY   /* forever360: vm.h's test, where vm.h isn't included (the re-host's VM has vm_base NULL) */
++extern uint32_t ppu_vm_size;
++#define VM_READY (vm_base != 0 || ppu_vm_size != 0)
++#endif
+ 
+ /* glibc's <sys/stat.h> exposes st_atime/st_mtime/st_ctime as macros that expand
+  * to st_atim.tv_sec etc.  They collide with the identically named members of the
+@@ -232,13 +236,13 @@ extern uint8_t* vm_base;
+ static void* gptr(const void* guest)
+ {
+     uint32_t ea = (uint32_t)(uintptr_t)guest;
+-    return (ea && vm_base) ? (void*)(vm_base + ea) : (void*)0;
++    return (ea && VM_READY) ? (void*)(vm_base + ea) : (void*)0;
+ }
+ 
+ static const char* gpath(const char* guest)
+ {
+     uint32_t ea = (uint32_t)(uintptr_t)guest;
+-    return (ea && vm_base) ? (const char*)(vm_base + ea) : (const char*)0;
++    return (ea && VM_READY) ? (const char*)(vm_base + ea) : (const char*)0;
+ }
+ 
+ int cellfs_translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
+diff --git a/libs/system/cellMsgDialog.c b/libs/system/cellMsgDialog.c
+index ef3fae1e..15d5797f 100644
+--- a/libs/system/cellMsgDialog.c
++++ b/libs/system/cellMsgDialog.c
+@@ -15,6 +15,10 @@
+ #include <ctype.h>   /* tolower: the yes/no auto-answer heuristic */
+ #include "../../runtime/platform/win32_compat.h"   /* GetTickCount64 on POSIX too */
+ #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_read/vm_write: guest EA -> host */
++#ifndef VM_READY   /* forever360: vm.h's test, where vm.h isn't included (the re-host's VM has vm_base NULL) */
++extern uint32_t ppu_vm_size;
++#define VM_READY (vm_base != 0 || ppu_vm_size != 0)
++#endif
+ 
+ /* Pointer parameters here are GUEST addresses, and the dialog callback is a
+  * guest OPD -- the HLE ABI adapter passes both straight through as guest
+@@ -26,7 +30,7 @@ extern uint8_t* vm_base;
+ static const char* guest_str(const void* p)
+ {
+     uint32_t ea = (uint32_t)(uintptr_t)p;
+-    return (ea && vm_base) ? (const char*)(vm_base + ea) : "<null>";
++    return (ea && VM_READY) ? (const char*)(vm_base + ea) : "<null>";
+ }
+ 
+ /* Do not run a completion before Open2 returns: games establish their
+diff --git a/libs/video/rsx_commands.c b/libs/video/rsx_commands.c
+index a39639f1..b9cf746c 100644
+--- a/libs/video/rsx_commands.c
++++ b/libs/video/rsx_commands.c
+@@ -21,6 +21,7 @@
+ #include <string.h>
+ #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
+ #include "ps3emu/log_first.h"
++#include "ps3emu/f360_tl.h"   /* forever360 (hw69) */
+ 
+ /* ---------------------------------------------------------------------------
+  * Global backend
+@@ -349,11 +350,14 @@ static inline void rsx_vp_ucode_word(rsx_state* state, u32 data)
+ {
+     u32 w = state->vp_ucode_write;
+     if (w + 4 <= sizeof(state->vp_ucode)) {
+-        /* data is host-endian already; store as little-endian bytes. */
++        /* data is host-endian already; stored as it is. rsx_vp_decompiler.c reads these words in the host's order,
++         * as it does the draw engine's register file (forever360, hw10: both were little-endian before, which a
++         * big-endian host read swapped). */
+         /* Titles upload a draw's program before every draw, mostly the
+          * one already there. Only a changed word changes the program
+          * (vp_dirty lets the backend skip looking it up again). */
+-        const u8 b[4] = { (u8)data, (u8)(data >> 8), (u8)(data >> 16), (u8)(data >> 24) };
++        u8 b[4];
++        memcpy(b, &data, sizeof b);
+         if (memcmp(&state->vp_ucode[w], b, 4) != 0) {
+             memcpy(&state->vp_ucode[w], b, 4);
+             state->vp_dirty = 1;
+@@ -399,6 +403,13 @@ static inline void rsx_vp_const_word(rsx_state* state, u32 reg_offset, u32 data)
+  * the constant window (a constant run may open with the load slot) are
+  * handled here in one call. Returns 0, having done nothing, for any other run
+  * and while RSX_TRACE is on. */
++/* forever360: a FIFO word (big-endian in guest memory) as a host value on any host; a loaded word byte-swapped is
++ * right only on a little-endian one, and the big-endian console's vertex programs and constants came out swapped. */
++static inline u32 rsx_rd_be32(const u8* p)
++{
++    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
++}
++
+ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ {
+     static int tr = -1;
+@@ -406,26 +417,22 @@ int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+     if (tr || !count) return 0;
+     const u32 end = method + count * 4;
+     if (method >= NV4097_SET_TRANSFORM_PROGRAM && end <= NV4097_SET_TRANSFORM_PROGRAM + 32 * 4) {
+-        for (u32 i = 0; i < count; i++) {
+-            u32 v; memcpy(&v, src + i * 4, 4);
+-            rsx_vp_ucode_word(state, __builtin_bswap32(v));
+-        }
++        for (u32 i = 0; i < count; i++)
++            rsx_vp_ucode_word(state, rsx_rd_be32(src + i * 4));
+         return 1;
+     }
+     if (method >= NV4097_SET_TRANSFORM_CONSTANT_LOAD &&
+         end <= NV4097_SET_TRANSFORM_CONSTANT + NV4097_SET_TRANSFORM_CONSTANT_DWORDS * 4) {
+         u32 i = 0;
+         if (method == NV4097_SET_TRANSFORM_CONSTANT_LOAD) {
+-            u32 v; memcpy(&v, src, 4);
+-            rsx_process_method(state, method, __builtin_bswap32(v));   /* the load slot */
++            rsx_process_method(state, method, rsx_rd_be32(src));   /* the load slot */
+             i = 1;
+         } else if (method < NV4097_SET_TRANSFORM_CONSTANT) {
+             return 0;
+         }
+-        for (; i < count; i++) {
+-            u32 v; memcpy(&v, src + i * 4, 4);
+-            rsx_vp_const_word(state, (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4, __builtin_bswap32(v));
+-        }
++        for (; i < count; i++)
++            rsx_vp_const_word(state, (method + i * 4 - NV4097_SET_TRANSFORM_CONSTANT) / 4,
++                              rsx_rd_be32(src + i * 4));
+         return 1;
+     }
+     return 0;
+@@ -530,6 +537,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+         u32 val = method == 0x1D74 ? data
+                 : (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
+         if (ea) vm_write32(ea, val);
++        f360_tl(F360_TL_SEMA, 1, s_sem_off, val);   /* forever360 (hw69) */
+         return 0;
+       }
+       if (method == 0x1D70) {
+@@ -543,6 +551,7 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
+          * Apply the same swap the hardware does so the pre-swap cancels out. */
+         u32 val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);
+         vm_write32(VM_HLE_INJECT_BASE + (s_sem_off & 0x00FFFFFFu), val);
++        f360_tl(F360_TL_SEMA, 1, s_sem_off, val);   /* forever360 (hw69) */
+         { static u32 seen[64]; static int ns = 0; int k = 0;   /* TEMP: distinct release offsets */
+           for (; k < ns; k++) if (seen[k] == s_sem_off) break;
+           if (k == ns && ns < 64) { seen[ns++] = s_sem_off;
+diff --git a/libs/video/rsx_texture_layout.c b/libs/video/rsx_texture_layout.c
+index 51a30a23..dc6ddd45 100644
+--- a/libs/video/rsx_texture_layout.c
++++ b/libs/video/rsx_texture_layout.c
+@@ -5,6 +5,7 @@
+ 
+ #include <stdlib.h>   /* getenv, atoi */
+ #include <string.h>   /* memcpy       */
++#include <stdio.h>    /* fprintf: rsx_texture_hash_log */
+ 
+ u32 rsx_log2_ceil(u32 v)
+ {
+@@ -184,6 +185,12 @@ static u32 be32(const u8* p)
+  * little-endian on every host this runs on. */
+ static void swap_components(u8* d, const u8* s, u32 n, u32 width)
+ {
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    /* forever360: on a big-endian host (the console) the guest's order is the host's, which is what Vulkan's
++     * formats hold there (vulkan4xenon docs/SUPPORT.md, Formats: each component in the CPU's byte order). */
++    memcpy(d, s, (size_t)n * width);
++    return;
++#endif
+     for (u32 c = 0; c < n; c++)
+         for (u32 b = 0; b < width; b++)
+             d[c * width + b] = s[c * width + (width - 1u - b)];
+@@ -321,6 +328,26 @@ void rsx_texture_decode(void* dst, u32 dst_pitch,
+         }
+         return;
+     }
++#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    /* forever360 (hw39): the same on a big-endian host (the console), where these went through decode_texel byte by
++     * byte: hw38's movie frames (960x544 A8R8G8B8, re-uploaded each picture) took ~24 ms each on the renderer's thread.
++     * Guest A,R,G,B read as one word is (v << 8) | (v >> 24) as R,G,B,A; D8R8G8B8's alpha byte, the last, 255. */
++    if (!tl->swizzled && (tl->base_format == 0x85u || tl->base_format == 0x9Eu) &&
++        sbpp == 4u && dbpp == 4u) {
++        const u32 alpha = tl->base_format == 0x9Eu ? 0x000000FFu : 0u;
++        for (u32 y = 0; y < h; y++) {
++            const u8* srow = src + (size_t)y * tl->row_bytes;
++            u8* drow = d + (size_t)y * dst_pitch;
++            for (u32 x = 0; x < w; x++) {
++                u32 v;
++                memcpy(&v, srow + (size_t)x * 4u, 4);
++                if (!argb_as_rgba) v = (v << 8) | (v >> 24);
++                v |= alpha;
++                memcpy(drow + (size_t)x * 4u, &v, 4);
++            }
++        }
++        return;
++    }
+ #endif
+ 
+     /* Morton order interleaves the low bits of x and y, so a swizzled image
+@@ -458,3 +485,47 @@ u8 rsx_texture_expand_mask(u32 format, u32 control1, u32 filter, u32 address)
+     if (mask && ((format & 0x9Fu) == 0x94u || (format & 0x9Fu) == 0x95u)) mask |= 0x10u;
+     return mask;
+ }
++
++/* forever360: F360_TEX_LOG=2 (hw12: the console's DXT textures came out as noise). Each texture's first level, its
++ * guest bytes and their decode, hashed and logged once per location, offset, format, size and contents. The PC's draw
++ * engine, the big-endian test host's null backend (qemu) and the console all log them, so a texture whose bytes differ
++ * between hosts shows on which side they changed. The decode takes A8R8G8B8 as ARGB on every host. */
++static unsigned long long tex_fnv(const u8* p, size_t n)
++{
++    unsigned long long h = 1469598103934665603ull;
++    for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
++    return h;
++}
++
++void rsx_texture_hash_log(const char* who, u32 location, u32 offset, const u8* src, u32 fmt, u32 w, u32 h,
++                          u32 levels, u32 pitch)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("F360_TEX_LOG"); on = e && e[0] == '2'; }
++    if (!on || !src || !w || !h) return;
++    rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
++    if (!rsx_texture_mip_chain(fmt, w, h, levels ? levels : 1u, pitch, lv)) return;
++    const rsx_tex_layout* tl = &lv[0].tl;
++    if (!tl->face_bytes || !tl->dst_row_bytes || !tl->rows) return;
++    const unsigned long long hs = tex_fnv(src + lv[0].offset, tl->face_bytes);
++    static struct { u32 loc, off, fmt, wh; unsigned long long hs; } seen[4096];
++    static unsigned nseen;
++    for (unsigned i = 0; i < nseen; i++)
++        if (seen[i].off == offset && seen[i].loc == location && seen[i].fmt == fmt &&
++            seen[i].wh == (w << 16 | h) && seen[i].hs == hs)
++            return;
++    if (nseen >= 4096u) return;
++    seen[nseen].loc = location; seen[nseen].off = offset; seen[nseen].fmt = fmt;
++    seen[nseen].wh = w << 16 | h; seen[nseen].hs = hs;
++    nseen++;
++    const size_t n = (size_t)tl->dst_row_bytes * tl->rows;
++    u8* dec = (u8*)malloc(n);
++    unsigned long long hd = 0;
++    if (dec) {
++        rsx_texture_decode(dec, tl->dst_row_bytes, src + lv[0].offset, lv[0].w, lv[0].h, tl, 0);
++        hd = tex_fnv(dec, n);
++        free(dec);
++    }
++    fprintf(stderr, "[texhash] %s #%u loc %u off 0x%08X fmt 0x%02X %ux%u levels %u pitch %u: src %016llx (%u bytes) "
++            "dec %016llx\n", who, nseen, location, offset, fmt, w, h, levels, pitch, hs, tl->face_bytes, hd);
++}
+diff --git a/libs/video/rsx_texture_layout.h b/libs/video/rsx_texture_layout.h
+index 1ac2845e..9332acef 100644
+--- a/libs/video/rsx_texture_layout.h
++++ b/libs/video/rsx_texture_layout.h
+@@ -237,6 +237,11 @@ void rsx_texture_component_remap(u32 control1, u32 rsx_fmt, u8 out[4]);
+  * disagree about it. */
+ int rsx_texture_argb_is_rgba(void);
+ 
++/* forever360: F360_TEX_LOG=2 logs each texture's first level hashed, its guest bytes and their decode, once per
++ * location, offset, format, size and contents ("[texhash]" lines), to compare hosts texture by texture. */
++void rsx_texture_hash_log(const char* who, u32 location, u32 offset, const u8* src, u32 fmt, u32 w, u32 h,
++                          u32 levels, u32 pitch);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/video/rsx_vertex_fetch.c b/libs/video/rsx_vertex_fetch.c
+index 7d08c22b..13b88b08 100644
+--- a/libs/video/rsx_vertex_fetch.c
++++ b/libs/video/rsx_vertex_fetch.c
+@@ -7,12 +7,13 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++extern uint32_t ppu_vm_size;   /* forever360: the re-host's VM is up with vm_base NULL (vm.h VM_READY) */
+ 
+ float rsx_rd_bef(const u8* p)
+ {
+-    u32 w; memcpy(&w, p, 4);
+-    w = ((w >> 24) & 0xFFu) | ((w >> 8) & 0xFF00u) |
+-        ((w << 8) & 0xFF0000u) | ((w << 24) & 0xFF000000u);
++    /* forever360: the bytes in big-endian order on any host. A word loaded and then swapped is right only on a
++     * little-endian one; the big-endian console read every float attribute scrambled. */
++    const u32 w = ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+     float f; memcpy(&f, &w, 4); return f;
+ }
+ 
+@@ -39,7 +40,7 @@ void rsx_fetch_attrib(const rsx_state* st, int idx, u32 vi, float out[4])
+     out[3] = st->vertex_data4f[idx][3];
+ 
+     const rsx_vertex_attrib* a = &st->vertex_attribs[idx];
+-    if (!a->enabled || a->stride == 0 || !vm_base) return;
++    if (!a->enabled || a->stride == 0 || !(vm_base || ppu_vm_size)) return;
+ 
+     /* Vertex frequency divisor (instancing). An ordinary array
+      * (rsx_vertex_freq_plain: freq 0, or 1 with DIVIDE) is per-vertex.
+diff --git a/libs/video/rsx_vp_decompiler.c b/libs/video/rsx_vp_decompiler.c
+index ba6c18eb..f5cb938d 100644
+--- a/libs/video/rsx_vp_decompiler.c
++++ b/libs/video/rsx_vp_decompiler.c
+@@ -32,9 +32,14 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
+-/* ---- little-endian word read (RPCS3-capture native order) --------------- */
++/* ---- word read: the program's words as the host holds them -------------- */
++/* forever360 (hw10): the words are the register file's (rsx_dispatch.c stores each SET_TRANSFORM_PROGRAM argument as
++ * a host u32), so they are read in the host's own byte order. This read assembled them little-endian, the order an
++ * RPCS3 capture holds on a PC; on the big-endian console every word came out byte-swapped, D3's end bit was never
++ * seen, the program's size read 0, and every draw fell back to the built-in programs, which the console's shader pack
++ * doesn't hold: every pipeline failed and every frame stayed black. On a little-endian host this is the same read. */
+ static u32 rd_le(const u8* p)
+-{ return (u32)p[0] | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24); }
++{ u32 v; memcpy(&v, p, sizeof v); return v; }
+ 
+ /* ---- opcode names ------------------------------------------------------ */
+ const char* rsx_vp_vec_name(u32 op)
+diff --git a/runtime/spu/spu_lifted_job.h b/runtime/spu/spu_lifted_job.h
+index 499f3a65..d3ae90c4 100644
+--- a/runtime/spu/spu_lifted_job.h
++++ b/runtime/spu/spu_lifted_job.h
+@@ -19,6 +19,7 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++extern uint32_t ppu_vm_size;   /* forever360: the re-host's VM is up with vm_base NULL (vm.h VM_READY) */
+ 
+ void spu_mfc_release(spu_context* ctx);   /* spu_channels.c */
+ 
+@@ -46,6 +47,7 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
+     extern uint8_t* vm_base;
+     spu_context ctx;
+     spu_context_init(&ctx, 0);
++    ctx.tramp_slot = &g_spu_trampoline_fn;   /* forever360 (hw53): this thread's, for the drains */
+     if (inmbox_val) spu_channel_write(&ctx.ch_in_mbox, inmbox_val);
+     /* Identify the context as the real thread so a WrOutMbox/WrOutIntrMbox the
+      * SPU issues reaches the RIGHT connected event queue: g_spu_out_mbox_hook ->
+@@ -72,7 +74,7 @@ static inline int32_t spu_run_interp_job(uint8_t* local_store, uint32_t entry_pc
+      * addressable). So the low 32 bits of the guest u64 go in word0, high in
+      * word1 -- NOT the plain big-endian doubleword order (which would put the EA
+      * in word1 and trip the assert on any real pointer arg). */
+-    if (args_ea && vm_base) {
++    if (args_ea && (vm_base || ppu_vm_size)) {
+         for (int i = 0; i < 4; i++) {
+             const uint8_t* p = vm_base + args_ea + i * 8;
+             uint32_t hi = ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
+@@ -165,6 +167,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
+     if (!entry) return -1;
+     spu_context ctx;
+     spu_context_init(&ctx, 0);
++    ctx.tramp_slot = &g_spu_trampoline_fn;   /* forever360 (hw53): this thread's (the sound engine's tasks run here) */
+     { static int s_cl = -1;
+       if (s_cl < 0) s_cl = getenv("SPU_CTX_LOG") ? 1 : 0;
+       if (s_cl) { fprintf(stderr, "[spu-ctx] new job context %p image=%d\n",
+@@ -261,7 +264,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
+          * pointer-to-its-arguments where it expected argument one: MultiStream's
+          * mixer ran ~12 hops of CRT, touched no channels at all, and returned
+          * (branch to LS 0) without ever reaching its service loop. */
+-        if (opts && args_ea && vm_base) {
++        if (opts && args_ea && (vm_base || ppu_vm_size)) {
+             for (int i = 0; i < 4; i++) {
+                 const uint8_t* p_ = vm_base + args_ea + i * 8;
+                 uint32_t hi = ((uint32_t)p_[0]<<24)|((uint32_t)p_[1]<<16)|((uint32_t)p_[2]<<8)|p_[3];
+diff --git a/runtime/spu/spu_lifted_thread.c b/runtime/spu/spu_lifted_thread.c
+index e18d9bde..c43046e3 100644
+--- a/runtime/spu/spu_lifted_thread.c
++++ b/runtime/spu/spu_lifted_thread.c
+@@ -8,6 +8,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++extern uint32_t ppu_vm_size;   /* forever360: the re-host's VM is up with vm_base NULL (vm.h VM_READY) */
+ 
+ extern uint8_t* vm_base;
+ 
+@@ -23,7 +24,7 @@ int  spu_run_with_halt(void (*entry)(struct spu_context*), struct spu_context* c
+  * one from a translation unit full of syscall handlers. */
+ static uint32_t rd_be32(uint32_t ea)
+ {
+-    if (!vm_base) return 0;
++    if (!(vm_base || ppu_vm_size)) return 0;
+     const uint8_t* p = vm_base + ea;
+     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+@@ -44,7 +45,7 @@ static uint32_t rd_be32(uint32_t ea)
+  * keeps this working for images built by either convention. */
+ static void spu_deploy_image(spu_context* ctx, uint32_t img_ea)
+ {
+-    if (!img_ea || !vm_base) return;
++    if (!img_ea || !(vm_base || ppu_vm_size)) return;
+     uint32_t segs_ea = rd_be32(img_ea + 0x08);
+     int32_t  nsegs   = (int32_t)rd_be32(img_ea + 0x0C);
+     if (!segs_ea) return;
+diff --git a/runtime/spu/spu_raw.c b/runtime/spu/spu_raw.c
+index be77bfdc..a2fec045 100644
+--- a/runtime/spu/spu_raw.c
++++ b/runtime/spu/spu_raw.c
+@@ -49,6 +49,7 @@ extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
+ /* For attributing an MMIO store to the guest code that made it. */
+ #include "../ppu/ppu_context.h"
+ #include "ps3emu/thread_name.h"
++extern uint32_t ppu_vm_size;   /* forever360: the re-host's VM is up with vm_base NULL (vm.h VM_READY) */
+ extern PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+ extern void ps3_hle_register_ctx(uint32_t nid, const char* name,
+                                  void (*fn)(ppu_context*));
+@@ -198,7 +199,7 @@ static uint32_t            s_pending_elf_entry;
+ 
+ void spu_raw_note_image(uint32_t src_ea, uint32_t entry)
+ {
+-    if (!vm_base) return;
++    if (!(vm_base || ppu_vm_size)) return;
+     const uint8_t* e = vm_base + src_ea;
+     uint32_t shoff = ((uint32_t)e[0x20] << 24) | ((uint32_t)e[0x21] << 16) |
+                      ((uint32_t)e[0x22] << 8)  |  (uint32_t)e[0x23];
+@@ -409,7 +410,7 @@ static void raw_spu_start(raw_spu* s)
+     }
+ 
+     if (!s->ctx) {
+-        s->ctx = (spu_context*)malloc(sizeof(spu_context));
++        s->ctx = spu_context_alloc(0);
+         if (!s->ctx) return;
+     }
+     spu_context_init(s->ctx, n);
+@@ -417,6 +418,12 @@ static void raw_spu_start(raw_spu* s)
+     /* THE point of this whole file: local store is the guest window, not a copy.
+      * The PPU keeps writing command buffers into it while the SPU runs. */
+     s->ctx->ls       = vm_base + s->base;
++#if PS3_U128_VMX && !defined(SPU_SCALAR_HELPERS) && !defined(SPU_SCALAR_INT)
++    /* forever360: the VMX LS accessors index the context's own store (spu_helpers_vmx.h ls_vec), not ctx->ls. */
++    { static int warned;
++      if (!warned++) fprintf(stderr, "[spu-raw] spu%u: lifted code reads ctx->ls_store, not this guest window "
++                                     "(spu_helpers_vmx.h): raw SPUs need SPU_SCALAR_HELPERS\n", n); }
++#endif
+     s->ctx->image_id = image_id;
+     s->entry         = entry;
+     s->ctx->gpr[1]._u32[0] = SPU_LS_SIZE - 0x10;      /* SPU ABI stack top */
+@@ -779,7 +786,7 @@ static void hle_raw_spu_image_load(ppu_context* ctx)
+ {
+     uint32_t n      = (uint32_t)ctx->gpr[3];
+     uint32_t img_ea = (uint32_t)ctx->gpr[4];
+-    if (n >= SPU_RAW_COUNT || !img_ea || !vm_base) {
++    if (n >= SPU_RAW_COUNT || !img_ea || !(vm_base || ppu_vm_size)) {
+         ctx->gpr[3] = (uint64_t)(int64_t)CELL_EINVAL;
+         return;
+     }
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index e5be07d6..818450aa 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -49,6 +49,10 @@ extern void spu_raw_note_image(uint32_t src_ea, uint32_t entry);
+ #include "../platform/win32_compat.h"   /* QueryPerformanceCounter shim for the SPU_SPEED timing */
+ #include "ps3emu/log_first.h"
+ #include "ps3emu/thread_name.h"
++#ifndef VM_READY   /* forever360: vm.h's test, where vm.h isn't included (the re-host's VM has vm_base NULL) */
++extern uint32_t ppu_vm_size;
++#define VM_READY (vm_base != 0 || ppu_vm_size != 0)
++#endif
+ 
+ /* ---------------------------------------------------------------------------
+  * TTY syscalls (used by PS3 CRT for debug output)
+@@ -71,7 +75,7 @@ static int64_t sys_tty_write(ppu_context* ctx)
+ 
+     (void)ch; /* channel number, ignored */
+ 
+-    if (buf_ea && len > 0 && vm_base) {
++    if (buf_ea && len > 0 && VM_READY) {
+         /* Write guest string data to host stderr */
+         fwrite(vm_base + buf_ea, 1, len, stderr);
+         fflush(stderr);
+@@ -201,7 +205,7 @@ static int64_t sys_tty_write(ppu_context* ctx)
+     }
+ 
+     /* Write back the number of bytes written */
+-    if (pwr_ea && vm_base) {
++    if (pwr_ea && VM_READY) {
+         uint32_t be_len = ((len >> 24) & 0xFF) | ((len >> 8) & 0xFF00) |
+                           ((len << 8) & 0xFF0000) | ((len << 24) & 0xFF000000);
+         memcpy(vm_base + pwr_ea, &be_len, 4);
+@@ -216,7 +220,7 @@ static int64_t sys_tty_read(ppu_context* ctx)
+     uint32_t prd_ea = (uint32_t)ctx->gpr[6];
+ 
+     /* No TTY input available — return 0 bytes read */
+-    if (prd_ea && vm_base)
++    if (prd_ea && VM_READY)
+         memset(vm_base + prd_ea, 0, 4);
+ 
+     return 0;
+@@ -419,7 +423,7 @@ static spu_thread_t* spu_alloc_thread(void)
+ static void vm_write_be32(uint32_t guest_addr, uint32_t val)
+ {
+     extern uint8_t* vm_base;
+-    if (!vm_base || !guest_addr) return;
++    if (!VM_READY || !guest_addr) return;
+     uint8_t* p = vm_base + guest_addr;
+     p[0] = (uint8_t)(val >> 24);
+     p[1] = (uint8_t)(val >> 16);
+@@ -430,7 +434,7 @@ static void vm_write_be32(uint32_t guest_addr, uint32_t val)
+ static uint32_t vm_read_be32(uint32_t guest_addr)
+ {
+     extern uint8_t* vm_base;
+-    if (!vm_base || !guest_addr) return 0;
++    if (!VM_READY || !guest_addr) return 0;
+     const uint8_t* p = vm_base + guest_addr;
+     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+            ((uint32_t)p[2] <<  8) | (uint32_t)p[3];
+@@ -535,7 +539,7 @@ static int64_t sys_spu_thread_group_create_handler(ppu_context* ctx)
+         gtype          = (int32_t)vm_read_be32(attr_ea + 8);
+         if (!nsize) name_ea = 0;
+     }
+-    if (name_ea && vm_base) {
++    if (name_ea && VM_READY) {
+         const char* src = (const char*)(vm_base + name_ea);
+         size_t i = 0;
+         for (; i < sizeof(g->name) - 1 && src[i]; i++)
+@@ -801,7 +805,7 @@ static void* spu_fallback_thread_proc(void* arg)
+  * src(pa64)} (0x18 bytes each). Returns the entry point, or 0 on failure. */
+ static uint32_t spu_load_image_to_ls(uint32_t img_ea, uint8_t* ls)
+ {
+-    if (!img_ea || !ls || !vm_base) return 0;
++    if (!img_ea || !ls || !VM_READY) return 0;
+     uint32_t entry = vm_read_be32(img_ea + 4);
+     uint32_t segs  = vm_read_be32(img_ea + 8);
+     uint32_t nsegs = vm_read_be32(img_ea + 12);
+@@ -962,7 +966,7 @@ static size_t spu_thread_image(const spu_thread_t* t, uint32_t* src, uint64_t* f
+ static int spu_thread_image_id(const spu_thread_t* t)
+ {
+     uint32_t src; uint64_t fp; int iid = 0, registered;
+-    if (!t->img_ea || !vm_base) return 0;
++    if (!t->img_ea || !VM_READY) return 0;
+     return spu_thread_image(t, &src, &fp, &iid, &registered) && registered ? iid : 0;
+ }
+ 
+@@ -1057,7 +1061,7 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
+          * waits on a fallback thread. Images with no lifted code fall through
+          * to the fallback and interpreter paths below, unchanged. */
+         if (spu_lifted_thread_available(t->entry_point)) {
+-            if (!t->sctx) t->sctx = (spu_context*)calloc(1, sizeof(spu_context));
++            if (!t->sctx) t->sctx = spu_context_alloc(1);
+             if (t->sctx) {
+                 spu_lifted_thread_desc d;
+                 d.tid      = t->tid;
+@@ -1102,7 +1106,7 @@ static int64_t sys_spu_thread_group_start_handler(ppu_context* ctx)
+          * build_spu_workloads.py populates. The two registries have always both
+          * existed; only the SPURS path consulted this one, so a title driving
+          * plain SPU thread groups never ran a line of its lifted SPU code. */
+-        if (!fb && t->img_ea && vm_base) {
++        if (!fb && t->img_ea && VM_READY) {
+             extern int32_t spu_registry_fallback(uint32_t, uint32_t, uint32_t, void*);
+             uint32_t src; uint64_t fp; int iid = 0, registered;
+             const size_t isz = spu_thread_image(t, &src, &fp, &iid, &registered);
+@@ -1397,7 +1401,7 @@ static int64_t sys_spu_thread_group_destroy_handler(ppu_context* ctx)
+                     t->local_store = NULL;
+                 }
+                 if (t->sctx) {
+-                    free(t->sctx);
++                    spu_context_free((spu_context*)t->sctx);   /* forever360 (hw42) */
+                     t->sctx = NULL;
+                 }
+                 t->in_use = 0;
+@@ -1935,7 +1939,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
+      * query result travels. */
+     { extern const uint8_t* spurs_job_ls_for_handle(uint32_t);
+       const uint8_t* jls = spurs_job_ls_for_handle(tid);
+-      if (jls && value_ea && vm_base && ls_offset + type <= SPU_LS_SIZE) {
++      if (jls && value_ea && VM_READY && ls_offset + type <= SPU_LS_SIZE) {
+           uint64_t v = 0;
+           for (uint32_t k = 0; k < type && k < 8; k++)
+               v = (v << 8) | jls[ls_offset + k];
+@@ -1950,7 +1954,7 @@ static int64_t sys_spu_thread_read_ls_handler(ppu_context* ctx)
+           return 0;
+       } }
+     spu_thread_t* t = spu_find_thread(tid);
+-    if (!t || !value_ea || !vm_base) {
++    if (!t || !value_ea || !VM_READY) {
+         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)0x80010005; /* CELL_ESRCH */
+         return (int64_t)ctx->gpr[3];
+     }
+@@ -2028,7 +2032,7 @@ uint32_t spu_thread_take_pending_inmbox(uint32_t tid)
+ static uint16_t vm_read_be16(uint32_t a)
+ {
+     extern uint8_t* vm_base;
+-    if (!vm_base || !a) return 0;
++    if (!VM_READY || !a) return 0;
+     const uint8_t* p = vm_base + a;
+     return (uint16_t)((p[0] << 8) | p[1]);
+ }
+@@ -2052,8 +2056,8 @@ static int64_t sys_spu_image_import_handler(ppu_context* ctx)
+     uint32_t itype  = (uint32_t)ctx->gpr[5];   /* PROTECT(0) / DIRECT(1) */
+     (void)itype;
+ 
+-    if (!img_ea || !src_ea || !vm_base) {
+-        if (img_ea && vm_base) memset(vm_base + img_ea, 0, 16);
++    if (!img_ea || !src_ea || !VM_READY) {
++        if (img_ea && VM_READY) memset(vm_base + img_ea, 0, 16);
+         ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)CELL_EFAULT;    /* was -14, a host errno */
+         return (int64_t)ctx->gpr[3];
+     }
+@@ -2200,12 +2204,12 @@ static int64_t sys_spu_image_open_handler(ppu_context* ctx)
+     uint32_t img_ea  = (uint32_t)ctx->gpr[3];
+     uint32_t path_ea = (uint32_t)ctx->gpr[4];
+ 
+-    if (img_ea && vm_base) {
++    if (img_ea && VM_READY) {
+         memset(vm_base + img_ea, 0, 16);
+         vm_write_be32(img_ea + 0, 1);        /* type = USER */
+     }
+ 
+-    if (!path_ea || !vm_base) {
++    if (!path_ea || !VM_READY) {
+         fprintf(stderr, "[SPU] image_open img=0x%08X path=NULL — empty image\n", img_ea);
+         fflush(stderr);
+         ctx->gpr[3] = 0;

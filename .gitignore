@@ -1,0 +1,22 @@
+# Game data and anything derived from it: never committed (this repository is public)
+game/
+work/
+deps/
+*.elf
+*.prx
+*.sprx
+*.pkg
+*.rap
+*.edat
+*.sdat
+*.xvag
+*.PSSG
+*.gz
+*.pam
+*.DAT
+*.TOC
+build/
+__pycache__/
+pc/build-*/
+*.xex
+*.map

@@ -1,0 +1,56 @@
+# Building journey360
+
+`default.xex` contains code lifted from the game, so everyone builds their own from their own copy of Journey. The
+steps below are the ones the port is developed with. They are **work in progress**: the port isn't playable yet.
+
+## Requirements
+
+- Windows 10/11 with WSL 2 and an Ubuntu distro holding the xSDK toolchain (`powerpc-xsdk-elf-*` GCC 15) and xSDK.
+  The scripts call the distro `CTR360-XSDK` and use `/opt/journey360-xsdk` for journey360's own copies; edit the
+  paths at the top of `tools/xsdk/*.sh` if yours differ.
+- In WSL: `cmake`, `ninja`, `rsync`, `python3`, `git`; for the test host also `qemu-user` (`qemu-ppc64`) and a
+  `powerpc64-linux-gnu` GCC.
+- Python 3.13 on Windows with `pycryptodome` and `capstone` (`py -3.13 -m pip install pycryptodome capstone`).
+- ps3recomp at commit `de4f0903` in `deps/ps3recomp`, with the patches in `tools/ps3recomp/patches` applied in
+  order (`git apply`).
+
+## 1. Decrypt the game
+
+Run the converter with `--keep-work`. Its work folder then holds what the build needs:
+
+    py -3.13 tools\convert360\360convert.py <your .pkg> --out work\stage\journey360 --keep-work --no-pause
+
+Copy `360convert_work\elf\*` to `work\elf` (EBOOT.elf, elfUAGold.prx, HotLoadUAGold.prx), `360convert_work\loader`
+to `work\loader`, `360convert_work\prx` to `work\prx` and `360convert_work\rehost` to `work\rehost`.
+
+## 2. Lift the SPU code
+
+- The SPURS job bodies, policy modules and overlays:
+  `py -3.13 -I tools\lift_spu_jobs.py work\elf\EBOOT.elf work\spu_jobs`
+- The embedded SPU programs: ps3recomp's PORT_SPU_INPUTS step (`tools\build_pc.cmd` runs it once and leaves
+  `work\spu_elf`).
+- The re-host header: `py -3.13 -I tools\rehost_header.py <lift dir> work\rehost`.
+
+## 3. Console dependencies (WSL)
+
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/fetch_deps.sh
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_glslang.sh
+
+`build_console.sh xsdk` applies `tools/xsdk/patches` to xSDK (logging, heap, pthread and the 720p-on-interlaced
+output fix) and rebuilds it.
+
+## 4. Build
+
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_console.sh xsdk f360
+
+The test host build (`linux64`) runs on PowerPC Linux under qemu:
+
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_console.sh linux64 f360
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/run_rehost.sh <run name> <seconds>
+
+## The 360convert folder
+
+    py -3.13 tools\convert360\build_360convert.py
+
+writes `work\convert360\release\360convert` (and a zip of it): `360convert.cmd`, python.org's Python, pycryptodome
+and the converter's scripts.

@@ -1,0 +1,694 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 84b7ac96..a95827ee 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -19,6 +19,7 @@
+ #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
+ #include "ps3emu/ps3_ftrace.h"
+ #include "spu_overlay_residency.h"
++#include "spu_coh_bitmap.h"    /* forever360 (hw55): spu_coh_line_reserved inline, for the lean channel path */
+ #include <stdint.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
+@@ -40,6 +41,7 @@
+ #include <time.h>
+ #include "../platform/win32_compat.h"
+ #include "ps3emu/log_first.h"
++extern uint32_t ppu_vm_size;   /* forever360: the re-host's VM is up with vm_base NULL (vm.h VM_READY) */
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -176,6 +178,10 @@ void (*g_spu_out_mbox_hook)(uint32_t group_id, uint32_t spu_id,
+  * stream is, so the only evidence is the DMA that writes it. NULL until
+  * installed, so a title with no SPU-built FIFO pays nothing. */
+ void (*g_spu_put_hook)(uint32_t ea, uint32_t size) = 0;
++/* forever360 (hw56): before an SPU PUT's copy, write tracking's (rsx_draw_engine.c rsx_wt_unprotect_range), and its
++ * window, where an inaccessible page still counts as committed (spu_dma.h mfc_ea_range_committed) */
++void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size) = 0;
++uint32_t g_vm_wt_lo, g_vm_wt_hi;
+ 
+ void spu_halt(spu_context* ctx)
+ {
+@@ -422,6 +428,7 @@ static DWORD WINAPI spu_pcsample_thread(LPVOID p)
+  * pointer with a generation published by concurrent cleanup. Saturation disables
+  * hits permanently rather than permitting a generation-wrap ABA. */
+ static _Atomic(uint64_t) s_mfc_cache_generation = 1;
++static uint32_t s_mfc_long_lookups, s_mfc_job_kept, s_mfc_job_released;   /* forever360 (hw58): spu_mfc_job_end */
+ static SPU_TLS struct {
+     spu_context* ctx;
+     mfc_engine* engine;
+@@ -470,6 +477,7 @@ static mfc_engine* mfc_for(spu_context* ctx)
+           const char* e = getenv("SPU_PCSAMPLE");
+           if (e) CreateThread(NULL, 0, spu_pcsample_thread, (LPVOID)(uintptr_t)(atoi(e) * 1000), 0, NULL);
+       } }
++    __atomic_fetch_add(&s_mfc_long_lookups, 1u, __ATOMIC_RELAXED);   /* forever360 (hw58) */
+     AcquireSRWLockShared(&s_mfc_claim_lock);
+     for (spu_mfc_slot* slot = s_mfc_slots; slot; slot = slot->next) {
+         if (slot->ctx == ctx) {
+@@ -520,6 +528,44 @@ void spu_mfc_release(spu_context* ctx)
+     ReleaseSRWLockExclusive(&s_mfc_claim_lock);
+ }
+ 
++/* forever360 (hw58): a SPURS job's end on its runner. Jobs ended with spu_mfc_release (twice): the claim lock taken
++ * exclusive, the engine's slot freed and the lookup cache's generation bumped, so every runner's next MFC access (each
++ * job's first, and one after any other runner's job end) went through mfc_for's locks, and each job's first through a
++ * malloc. hw56b's level ran ~34,000 jobs a 10 s on five runners: image 1 (one PUT a job) took 75-110 us a command, its
++ * samples on the block issuing it, and the DMA blocks of images 2, 5 and 8 led theirs. A runner's context is a stack
++ * local at the same address job after job: its engine stays, put back to a new one's state (mfc_engine_init, as mfc_for
++ * makes one), with no lock taken and the generation left alone. It is found through the caches this thread filled with
++ * the generation unchanged (so its slot is live); else, or with SPU_MFC_JOB_KEEP=0, the release as before. A later
++ * context at the address finds the slot in that new state, as it would have found a new one. */
++void spu_mfc_job_end(spu_context* ctx)
++{
++    if (!ctx) return;
++    static int s_keep = -1;
++    if (s_keep < 0) { const char* e = getenv("SPU_MFC_JOB_KEEP"); s_keep = !(e && *e == '0'); }
++    if (s_keep && spu_mfc_cache_enabled()) {
++        const uint64_t g = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
++        mfc_engine* m = NULL;
++        if (g != UINT64_MAX) {
++            if (ctx->lean_eng && ctx->lean_gen == g) m = (mfc_engine*)ctx->lean_eng;
++            else if (s_mfc_recent.ctx == ctx && s_mfc_recent.generation == g) m = s_mfc_recent.engine;
++        }
++        if (m) {
++            mfc_engine_init(m);
++            __atomic_fetch_add(&s_mfc_job_kept, 1u, __ATOMIC_RELAXED);
++            return;
++        }
++    }
++    __atomic_fetch_add(&s_mfc_job_released, 1u, __ATOMIC_RELAXED);
++    spu_mfc_release(ctx);
++}
++/* hw58: the counts since the last call ([spuprof], each 10 s) */
++void spu_mfc_lookup_counts(uint32_t* long_lookups, uint32_t* kept, uint32_t* released)
++{
++    *long_lookups = __atomic_exchange_n(&s_mfc_long_lookups, 0u, __ATOMIC_RELAXED);
++    *kept = __atomic_exchange_n(&s_mfc_job_kept, 0u, __ATOMIC_RELAXED);
++    *released = __atomic_exchange_n(&s_mfc_job_released, 0u, __ATOMIC_RELAXED);
++}
++
+ /* Exit safety net for contexts unwound off a departing thread's stack.
+  * Pointer comparisons suffice: the abandoned context need not be readable. */
+ void spu_mfc_forget_range(uintptr_t lo, uintptr_t hi)
+@@ -613,6 +659,20 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+                       int v = e ? atoi(e) : 0; s_at = e ? (v > 1 ? v : 40) : 0; }
+       if (s_at) { static int _a=0; if (PS3_LOG_FIRST(_a, s_at))
+         fprintf(stderr, "[atom] cmd=0x%02X ea=0x%08X (img=%d)\n", cmd, ea, ctx->image_id); } }
++    /* forever360: F360_ATOM_WATCH=<hex ea>[,<hex ea>]: every atomic on those 128-byte lines, with the image, the
++     * time and the line's first word, uncapped (a stall shows as the last one). */
++    { static int s_n = -1; static uint32_t s_w[4];
++      if (s_n < 0) { s_n = 0; const char* e = getenv("F360_ATOM_WATCH");
++                     for (const char* p = e; p && *p && s_n < 4;) { s_w[s_n++] = (uint32_t)strtoul(p, (char**)&p, 16) & ~0x7Fu;
++                                                                   while (*p == ',') p++; } }
++      for (int i = 0; i < s_n; i++)
++        if ((ea & ~0x7Fu) == s_w[i]) {
++            extern uint8_t* vm_base;
++            extern unsigned long long ps3_ms_now(void);
++            const uint8_t* m = vm_base + (ea & ~0x7Fu);
++            fprintf(stderr, "[atomwatch] t=%llu cmd=0x%02X ea=0x%08X img=%d word0=%02X%02X%02X%02X\n",
++                    ps3_ms_now(), cmd, ea, ctx->image_id, m[0], m[1], m[2], m[3]);
++        } }
+     /* cri task (img22) atomic on the taskset: dump the loaded bitset line so we can
+      * see if the task reads MY taskset (0x4005E000) with my READY bit, or elsewhere. */
+     { static int s_ct=-1; if(s_ct<0) s_ct=getenv("SPU_ATOMTRACE")?1:0;
+@@ -979,7 +1039,75 @@ static int channel_is_mfc(uint32_t ch)
+ /* ===========================================================================
+  * Channel write
+  * ===========================================================================*/
++/* forever360 (hw41): the lifted code's call, the preferred word alone (a scalar where spu_wrch took the whole register
++ * by value, through the stack); spu_wrch reads no other word of it. */
++/* forever360 (hw51): spu_dma.h's DMA modes. -1 until read; the console's A/B (spu_workload.c) turns it when
++ * g_spu_dma_ab. Every switch the long way's debugging looks at keeps mode 0. */
++volatile int g_spu_dma_mode = -1;
++int g_spu_dma_ab;
++/* forever360 (hw53): the console's A/B mode, set at each 10 s report (spu_workload.c): 0 the sound engine runs, 1 its
++ * tasks hold at their next wait for a signal (spu_taskset_wait_signal). Job times and the walker's waits by it. */
++volatile int g_f360_ab_mode;
++int spu_dma_mode_init(void)
++{
++    static const char* const k[] = {
++        "F360_WATCH_EA", "LBP_SKIP_NULL_DMA", "SPU_CMDDUMP", "SPU_CMDHIST", "SPU_DMACHK", "SPU_DMATRACE",
++        "SPU_DMATRACE_ALL", "SPU_DMATRACE_RAW", "SPU_DMA_LAX", "SPU_DMA_RANGE", "SPU_DMA_REPEAT_BACKOFF_MS",
++        "SPU_DMA_REPEAT_LIMIT", "SPU_DMA_REPEAT_LOG", "SPU_DMA_REPEAT_SECS", "SPU_DMA_SKIP_DUMP", "SPU_DMA_WATCH",
++        "SPU_DSP_IMAGE_EA", "SPU_DUMP_GET", "SPU_GETHIST", "SPU_H2LSRC", "SPU_MFC_TRACE", "SPU_OVL_DIAG",
++        "SPU_POISON_DMA_WATCH", "SPU_PUTEA", "SPU_PUTHIST", "SPU_ROWCOV", "SPU_SMC_HI", "SPU_SMC_LO", "SPU_SMC_WATCH",
++        "SPU_STACKEA_WATCH", "SPU_TAGPROBE", "SPU_VRAMPC", "SPU_WATCHEA", "SPU_WATCHEA_EVERY", "SPU_WATCHLSA",
++        "YDKJ_CRI_CHAIN", "YDKJ_DMA_IMG", "YDKJ_NO_CRI_R4", "SPU_LOCKGUARD", "SPU_DUMP_OVL", "SPU_CHHIST",
++    };
++    int debug = 0;
++    for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++) if (getenv(k[i])) debug = 1;
++    const char* e = getenv("F360_DMA_FAST");
++    int m = 0, ab = 0;
++    if (e && *e >= '0' && *e <= '2') m = *e - '0';
++#if defined(F360_CONSOLE)
++    /* hw52: hw51's console A/B (~860 s): jobs 5-7% faster lean (image 5 2.18 -> 2.06 ms, image 8 0.50 -> 0.46); GETs
++     * held for the tag wait gave nothing more. Lean by default; F360_DMA_FAST=0/2 for the others. */
++    else m = 1;
++#endif
++    if (debug) m = ab = 0;
++    g_spu_dma_ab = ab;
++    g_spu_dma_mode = m;
++    return m;
++}
++/* forever360 (hw51): a SPURS job's end (spurs_job.c): its held GETs land, and no more are held */
++void spu_dma_job_end(spu_context* ctx)
++{
++    if (ctx->dma_npend) mfc_defer_flush(ctx);
++    ctx->dma_defer = 0;
++}
++
++void spu_wrch_u32(spu_context* ctx, uint32_t channel, uint32_t v);
++/* forever360 (hw55): the lean channel path, at the end of this file */
++static int spu_lean_wrch(spu_context* ctx, uint32_t channel, uint32_t v);
++static int s_lean_on = -1;
+ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
++{
++    spu_wrch_u32(ctx, channel, value._u32[0]);   /* channel writes use the preferred slot */
++}
++static void spu_wrch_u32_body(spu_context* ctx, uint32_t channel, uint32_t v);
++/* forever360 (hw52): a job's time inside a channel write shows in the console sampler as hint 0x3E000 + channel x 16
++ * (spu_workload.c, "block entered last"): hw51's image 5 had 46% under block 0x14D8 (a tag wait, two GETs), whose
++ * timed DMA was ~8% of its time. The MFC parameter writes (stores into the context) stay unmarked. */
++void spu_wrch_u32(spu_context* ctx, uint32_t channel, uint32_t v)
++{
++    if ((channel == MFC_Cmd || channel == MFC_WrTagUpdate) && s_lean_on != 0 && spu_lean_wrch(ctx, channel, v))
++        return;   /* forever360 (hw55) */
++    const uint32_t ph = ctx->pc_hint;
++    if (!ph || channel == MFC_LSA || channel == MFC_EAH || channel == MFC_EAL || channel == MFC_Size ||
++        channel == MFC_TagID || channel == MFC_WrTagMask) {
++        spu_wrch_u32_body(ctx, channel, v);
++        return;
++    }
++    ctx->pc_hint = 0x3E000u | ((channel & 0x7Fu) << 4);
++    spu_wrch_u32_body(ctx, channel, v);
++    ctx->pc_hint = ph;
++}
++static void spu_wrch_u32_body(spu_context* ctx, uint32_t channel, uint32_t v)
+ {
+     /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
+      * worker that never issues an MFC command is either not being handed its
+@@ -991,7 +1119,6 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+           if ((++n % (unsigned long long)s_c) == 0) { fprintf(stderr, "[chw] %llu writes:%c", n, 10);
+               for (int i = 0; i < 128; i++) if (w[i])
+                   fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
+-    uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
+ 
+     /* The MFC parameter channels only latch a value in the context (see
+      * mfc_channel_write); the command write is what reaches the engine. Store
+@@ -1006,12 +1133,36 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+     case MFC_WrTagMask: ctx->mfc_tag_mask = v;    return;
+     default: break;
+     }
++    /* forever360 (hw51): held GETs land before any other channel write but a plain GET's command */
++    if (ctx->dma_npend && !(channel == MFC_Cmd && mfc_lean_kind(v) == 1u)) mfc_defer_flush(ctx);
+ 
+     if (channel_is_mfc(channel)) {
+         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
+          * not the plain GET/PUT the DMA engine would do. */
+         if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
+             return;
++#if defined(F360_CONSOLE) && (defined(__PPC__) || defined(__powerpc__))
++        /* forever360 (hw37): a sampled task's DMA commands and tag waits, timed ([spuprof]): hw36 put ~30% of the sound
++         * engine's samples at its calls to the DMA helpers (LS 0x12F40, 0x12F98) */
++        if (channel == MFC_Cmd || channel == MFC_WrTagUpdate) {
++            extern int f360_spu_dma_watched(const void* ctx);
++            if (f360_spu_dma_watched(ctx)) {
++                uint32_t t0, t1;
++                const uint32_t bytes = ctx->mfc_size;
++                __asm__ volatile("mftb %0" : "=r"(t0));
++                mfc_channel_write(mfc_for(ctx), ctx, channel, v);
++                __asm__ volatile("mftb %0" : "=r"(t1));
++                extern void f360_spu_dma_note(const void* ctx, int is_cmd, uint32_t bytes, uint32_t ticks);
++                f360_spu_dma_note(ctx, channel == MFC_Cmd, bytes, t1 - t0);
++                if (channel == MFC_Cmd) {   /* hw54: the tasks' transfers by kind, size, region and repeats */
++                    extern void f360_spu_dma_detail(const void* ctx, uint32_t cmd, uint32_t ea, uint32_t lsa, uint32_t size);
++                    f360_spu_dma_detail(ctx, v, ctx->mfc_eal, ctx->mfc_lsa, bytes);
++                }
++            } else {
++                mfc_channel_write(mfc_for(ctx), ctx, channel, v);
++            }
++        } else
++#endif
+         mfc_channel_write(mfc_for(ctx), ctx, channel, v);
+         /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
+          * DMA completes synchronously, so the instant the program arms tag
+@@ -1147,7 +1298,7 @@ static int yz_ch_block(void)
+ static void spu_resv_lost_poll(spu_context* ctx)
+ {
+     if (!(ctx->event_mask & 0x400u) || !ctx->resv_valid) return;
+-    if (!vm_base || ctx->resv_ea == 0) return;
++    if (!(vm_base || ppu_vm_size) || ctx->resv_ea == 0) return;
+     if (memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0) {
+         ctx->resv_valid = 0;
+         SPU_EVENT_SET(ctx, 0x400u);
+@@ -1250,8 +1401,29 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+ /* ===========================================================================
+  * Channel read (returns value in the preferred word slot)
+  * ===========================================================================*/
++/* forever360 (hw41): the value read, for the lifted code (a scalar it keeps as the register's preferred word); spu_rdch
++ * returns it in the preferred word, the others zero, as before. */
++uint32_t spu_rdch_u32(spu_context* ctx, uint32_t channel);
+ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+ {
++    return spu_make_preferred_u32(spu_rdch_u32(ctx, channel));
++}
++static uint32_t spu_rdch_u32_body(spu_context* ctx, uint32_t channel);
++uint32_t spu_rdch_u32(spu_context* ctx, uint32_t channel)   /* forever360 (hw52): marked as spu_wrch_u32, 0x3D000 */
++{
++    /* forever360 (hw55): a tag wait's status read is the status the update stored (mfc_channel_read): the long way
++     * looked the engine up for it (mfc_for, three thread-local lookups on xSDK) and read nothing from it */
++    if (channel == MFC_RdTagStat && s_lean_on > 0 && !ctx->dma_npend && !ctx->stop_request) return ctx->mfc_tag_status;
++    const uint32_t ph = ctx->pc_hint;
++    if (!ph) return spu_rdch_u32_body(ctx, channel);
++    ctx->pc_hint = 0x3D000u | ((channel & 0x7Fu) << 4);
++    const uint32_t r = spu_rdch_u32_body(ctx, channel);
++    ctx->pc_hint = ph;
++    return r;
++}
++static uint32_t spu_rdch_u32_body(spu_context* ctx, uint32_t channel)
++{
++    if (ctx->dma_npend) mfc_defer_flush(ctx);   /* forever360 (hw51): held GETs land before any channel read */
+     spu_honour_stop_request(ctx);
+     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
+       if (s_c) { static unsigned long long r[128]; static unsigned long long n;
+@@ -1285,7 +1457,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+ 
+     if (channel_is_mfc(channel)) {
+         v = mfc_channel_read(mfc_for(ctx), ctx, channel);
+-        return spu_make_preferred_u32(v);
++        return v;
+     }
+ 
+     switch (channel) {
+@@ -1341,7 +1513,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+         v = 0;
+         break;
+     }
+-    return spu_make_preferred_u32(v);
++    return v;
+ }
+ 
+ /* ===========================================================================
+@@ -1560,7 +1732,11 @@ typedef struct {
+  * task (gs_task) register LAST, so their functions were dropped wholesale and
+  * every indirect branch into them fell through to a branch-to-0. Size it for
+  * the real workload; the overflow is now loud (see spu_register_function). */
++#ifdef F360_CONSOLE   /* forever360: the game lifts 3,074 SPU functions; 4 MB of .bss is too much there */
++#define SPU_FN_REGISTRY_MAX 16384
++#else
+ #define SPU_FN_REGISTRY_MAX 262144
++#endif
+ static spu_reg_entry s_registry[SPU_FN_REGISTRY_MAX];
+ static uint32_t s_registry_count = 0;
+ 
+@@ -1590,7 +1766,11 @@ int spu_registry_entry(uint32_t i, void** host, uint32_t* ls_addr)
+  * walk, which is 1-3 entries (same LS addr across overlapping images).
+  * Registration is startup-single-threaded; lookups treat the index as
+  * read-only. Chain links store index+1 so zero-init means "empty". */
++#ifdef F360_CONSOLE
++#define SPU_FN_HASH_SIZE 8192
++#else
+ #define SPU_FN_HASH_SIZE 131072   /* power of two, ~= MAX/2 -> load factor ~2 */
++#endif
+ static uint32_t s_hash_head[SPU_FN_HASH_SIZE];
+ static uint32_t s_hash_tail[SPU_FN_HASH_SIZE];
+ static uint32_t s_hash_next[SPU_FN_REGISTRY_MAX];
+@@ -2448,7 +2628,13 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+             }
+             yz_lockstep_block_begin(ctx);
+             spu_taskset_parked_add(ts, tid, wobj);
++#if defined(F360_CONSOLE)
++            { extern void f360_spu_task_park(void*, uint32_t, int); f360_spu_task_park(ctx, ts, 1); }   /* hw36 */
++#endif
+             spu_taskset_wait_signal(ts, tid);
++#if defined(F360_CONSOLE)
++            { extern void f360_spu_task_park(void*, uint32_t, int); f360_spu_task_park(ctx, ts, 0); }
++#endif
+             spu_taskset_parked_del(ts, tid);
+             yz_lockstep_block_end(ctx);
+             spu_ef_deliver_owed(ctx, wobj);
+@@ -2475,6 +2661,7 @@ void spu_spurs_taskset_syscall(spu_context* ctx)   /* non-static: also called by
+ static int spu_smc_microstep(spu_context* ctx)
+ {
+     uint32_t pc = ctx->pc & SPU_LS_MASK & ~3u;
++    const uint32_t entry_pc = pc;   /* forever360: for the handoff log, the address the branch reached */
+     /* Straight runs of quadword loads and stores (lqa/stqa/lqd/stqd) go through
+      * a tight loop: no decode chain, no per-access probe. The WWS handler's
+      * generated save and restore stubs are 76 of them and a `bi`, run on every
+@@ -2654,11 +2841,18 @@ static int spu_smc_microstep(spu_context* ctx)
+          * III`s job kernel dies here on an `ilh` at LS 0x6638 -- a perfectly
+          * ordinary instruction the interpreter handles -- and with it the
+          * decompression job it was running never completes. */
+-        { static int _n = 0;
+-          if (PS3_LOG_FIRST(_n, 8))
++        { /* forever360 (hw21): each image and address once (up to 64), not the first 8 handoffs: the sound engine's
++           * first 8 were all its allocator, which hid two DSP loops interpreted on every call behind it. */
++          static uint64_t seen[64]; static volatile long nseen;
++          const uint64_t key = ((uint64_t)(uint32_t)ctx->image_id << 32) | entry_pc;
++          long k = 0, n = nseen;
++          while (k < n && k < 64 && seen[k] != key) k++;
++          if (k == n && n < 64) {
++              seen[n] = key; nseen = n + 1;
+               fprintf(stderr, "[spu-smc] microstep img=%d pc=0x%05X word 0x%08X not in the"
+-                      " microstep set -- handing to the interpreter (steps=%d)\n",
+-                      ctx->image_id, pc, w, steps); }
++                      " microstep set -- handing to the interpreter (steps=%d, entered at 0x%05X)\n",
++                      ctx->image_id, pc, w, steps, entry_pc);
++          } }
+         ctx->pc = pc;
+         /* Stop at the drain's return point too: it sits mid-function, so it is
+          * no lifted entry, and a job's return would otherwise run on through
+@@ -3392,6 +3586,307 @@ void spu_trace_pc(spu_context* ctx, uint32_t pc)
+     fprintf(s_trace_fp, "%05X\n", pc & SPU_LS_MASK);
+ }
+ 
++/* ===========================================================================
++ * forever360 (hw55): the lean channel path. hw54's console: a SPURS job's DMA command took ~2.2 us (image 5: 406,000 a
++ * 10 s, ~28% of its time, 53 bytes each) and its tag wait ~0.7 us; the sound engine's tag waits 1.3 us. The way there
++ * is ~1,000 PowerPC instructions: spu_wrch_u32_body -> spu_mfc_atomic -> f360_spu_dma_watched -> mfc_for (three
++ * thread-local lookups: __emutls_get_address -> pthread_getspecific -> KeTlsGetValue on xSDK) -> mfc_channel_write ->
++ * mfc_lean_cmd (spu_ls_watch_list, a fourth thread-local, memcpy, spu_overlay_note_get -> spu_ovl_dump), and a tag
++ * wait paid mfc_for twice (its update and its status read). A list command (image 1: 41 us each) went the long way an
++ * element at a time. Here a plain GET or PUT, a list of them without stall-and-notify, a tag update and its status read
++ * run with the engine kept in the context, the repeat watchdog per context, the debugging switches read once, and the
++ * lean way's checks (mfc_lean_fits, mfc_lean_put); anything else, or anything those turn down, goes the long way as
++ * before. DMA mode 1 only (spu_dma.h); F360_LEAN_CH=0: off.
++ * ===========================================================================*/
++static int spu_lean_init(void)
++{
++    int on = spu_dma_mode() >= 0;
++    const char* e = getenv("F360_LEAN_CH");
++    if (e && *e == '0') on = 0;
++    if (getenv("SPU_POLLTRACE") || getenv("SPU_DUMP_OVL") || getenv("SPU_CHHIST") || getenv("SPU_TAGPROBE")) on = 0;
++    { int nw = 0; (void)spu_ls_watch_list(&nw); if (nw) on = 0; }
++    s_lean_on = on;
++    fprintf(stderr, "[spu] the lean channel path (hw55): %s, DMA mode %d\n", on ? "on" : "off", (int)g_spu_dma_mode);
++    return on;
++}
++/* The context's engine: kept while the registry's generation stands (a release or a thread's cleanup moves it on, as
++ * for mfc_for's own cache). The generation is read before the lookup, so a later move only makes the next call look
++ * again. A context's own release needs its owner stopped, so the engine can't go while its owner runs here. */
++static inline mfc_engine* spu_lean_eng(spu_context* ctx)
++{
++    const uint64_t g = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
++    if (__builtin_expect(ctx->lean_gen == g && ctx->lean_eng != NULL, 1)) return (mfc_engine*)ctx->lean_eng;
++    if (g == UINT64_MAX) return NULL;
++    mfc_engine* const m = mfc_for(ctx);
++    ctx->lean_eng = m;
++    ctx->lean_gen = g;
++    return m;
++}
++/* mfc_lean_fits without its per-command debugging lookups (read once in spu_lean_init) and with the committed-page test
++ * on the bitmap alone: a page not in it yet goes the long way once, whose check (mfc_ea_range_committed) adds it */
++static inline int spu_lean_fits(uint32_t kind, uint32_t lsa, uint32_t ea, uint32_t size)
++{
++    if (!size || size > 0x4000u || (size >= 16u && (size & 15u)) || ((lsa ^ ea) & 15u)) return 0;
++    if (lsa >= SPU_LS_SIZE || size > SPU_LS_SIZE - lsa || (uint64_t)ea + size > 0x100000000ull) return 0;
++    if (kind == 2u && (ea < 0x10000u || (ea < 0x40005000u && ea + size > 0x40003000u))) return 0;
++    extern uint8_t g_vm_page_bitmap[65536 / 8];
++    const uint32_t p0 = ea >> 16, p1 = (ea + size - 1u) >> 16;
++    return ((g_vm_page_bitmap[p0 >> 3] >> (p0 & 7u)) & 1u) && ((g_vm_page_bitmap[p1 >> 3] >> (p1 & 7u)) & 1u);
++}
++static inline int spu_lean_fresh(spu_context* ctx, uint32_t ea, uint32_t lsa)   /* 0 from the 64th identical in a row */
++{
++    if (ea == ctx->lean_ea && lsa == ctx->lean_lsa) return ++ctx->lean_rep < 64u;
++    ctx->lean_ea = ea; ctx->lean_lsa = lsa; ctx->lean_rep = 0;
++    return 1;
++}
++/* spu_overlay_note_get only where it could act: a resident code span the GET lands on, or a registered source it
++ * could match (the same test its second half returns early on) */
++static inline void spu_lean_note_get(spu_context* ctx, uint32_t ea, uint32_t lsa, uint32_t size)
++{
++    for (unsigned s = 0; s < 4; s++) {
++        if (!ctx->resident_code[s].image_id) continue;
++        const uint32_t b = ctx->resident_code[s].lsa, e = b + ctx->resident_code[s].size;
++        if (lsa < e && lsa + size > b) { spu_overlay_note_get(ctx, ea, &ctx->ls[lsa], size); return; }
++    }
++    if (!__atomic_load_n(&s_ovl_src_count, __ATOMIC_ACQUIRE)) return;
++    if ((size < 512 || !atomic_load_explicit(&s_ovl_has_sig, memory_order_acquire)) && !spu_ovl_ea_known(ea)) return;
++    spu_overlay_note_get(ctx, ea, &ctx->ls[lsa], size);
++}
++static inline int spu_lean_lines_reserved(uint32_t ea, uint32_t size)
++{
++    const uint32_t a0 = ea & ~127u, a1 = (ea + size - 1u) & ~127u;
++    for (uint32_t a = a0; ; a += 128u) {
++        if (spu_coh_line_reserved(a)) return 1;
++        if (a == a1) return 0;
++    }
++}
++/* mfc_lean_put's copy, after its check: a line reserved since loses its reservation, as the long way's */
++static inline void spu_lean_put_copy(spu_context* ctx, uint32_t lsa, uint32_t ea, uint32_t size)
++{
++    if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, size);   /* hw56 */
++    memcpy(vm_base + ea, &ctx->ls[lsa], size);
++    const uint32_t a0 = ea & ~127u, a1 = (ea + size - 1u) & ~127u;
++    for (uint32_t a = a0; ; a += 128u) {
++        if (spu_coh_line_reserved(a)) { spu_lockline_lock(); spu_coh_notify_write_except(a, ctx); spu_lockline_unlock(); }
++        if (a == a1) break;
++    }
++    if (g_spu_put_hook) g_spu_put_hook(ea, size);
++}
++/* A GETL/PUTL without stall-and-notify elements, as mfc_run_list walks it (each element at the destination's quadword
++ * plus its EA's byte offset; the destination moves on by whole quadwords). Every element is checked before any moves;
++ * a GET landing on the list itself goes the long way, which reads each element just before its transfer. */
++/* hw56: why the lean way said no, per SPU image (image_id & 31): hw55's image 1 still took 41 us a command. */
++enum { LD_NPEND, LD_OFF, LD_TAGEV, LD_EAH, LD_STALL, LD_PROBE, LD_KIND, LD_LSHAPE, LD_LSTALL, LD_LFIT, LD_LSELF,
++       LD_LRES, LD_LREPEAT, LD_FIT, LD_RES, LD_REPEAT, LD_PAGE, LD_N };
++static const char* const k_lean_decl_name[LD_N] = {
++    "DMA pending the long way", "off", "tag event armed", "high EA word", "list stall mask", "probe image",
++    "other command", "list shape", "list stall-and-notify", "list element misfit", "list GET onto the list",
++    "list PUT on a reserved line", "list repeated", "misfit", "PUT on a reserved line", "repeated",
++    "page not in the committed bitmap" };
++static uint32_t s_lean_decl[32][LD_N], s_lean_took[32], s_lean_cmd[32];
++#define LEAN_NO(r) do { s_lean_decl[ctx->image_id & 31u][r]++; return 0; } while (0)
++
++static int spu_lean_list(spu_context* ctx, mfc_engine* eng, uint32_t cmd, uint32_t bit)
++{
++    const uint32_t kind = (cmd & 0x40u) ? 1u : 2u;
++    const uint32_t list = ctx->mfc_eal & SPU_LS_MASK, n = ctx->mfc_size >> 3, dest0 = ctx->mfc_lsa & SPU_LS_MASK;
++    if (!n || (ctx->mfc_size & 7u) || n > 2048u || list + n * 8u > SPU_LS_SIZE) return -LD_LSHAPE;
++    uint32_t d = dest0;
++    for (uint32_t i = 0; i < n; i++) {
++        const uint32_t el = list + i * 8u;
++        const uint32_t w0 = spu_ls_read32(ctx, el), eal = spu_ls_read32(ctx, el + 4u), sz = w0 & 0x7FFFu;
++        if (w0 >> 31) return -LD_LSTALL;
++        if (!sz) continue;
++        const uint32_t tl = (d & ~15u) | (eal & 15u);
++        if (!spu_lean_fits(kind, tl, eal, sz)) return -LD_LFIT;
++        if (kind == 1u && tl < list + n * 8u && tl + sz > list) return -LD_LSELF;
++        if (kind == 2u && spu_lean_lines_reserved(eal, sz)) return -LD_LRES;
++        d = (d & ~15u) + ((sz + 15u) & ~15u);
++    }
++    if (!spu_lean_fresh(ctx, 0xFFF00000u | list, dest0)) return -LD_LREPEAT;
++    d = dest0;
++    for (uint32_t i = 0; i < n; i++) {
++        const uint32_t el = list + i * 8u;
++        const uint32_t sz = spu_ls_read32(ctx, el) & 0x7FFFu, eal = spu_ls_read32(ctx, el + 4u);
++        if (!sz) continue;
++        const uint32_t tl = (d & ~15u) | (eal & 15u);
++        if (kind == 1u) { memcpy(&ctx->ls[tl], vm_base + eal, sz); spu_lean_note_get(ctx, eal, tl, sz); }
++        else spu_lean_put_copy(ctx, tl, eal, sz);
++        d = (d & ~15u) + ((sz + 15u) & ~15u);
++    }
++    eng->tag_completed |= bit;
++    return 1;
++}
++#if defined(F360_CONSOLE) && (defined(__PPC__) || defined(__powerpc__))
++#define SPU_LEAN_TIMED 1
++static inline uint32_t spu_lean_tb(void) { uint32_t t; __asm__ volatile("mftb %0" : "=r"(t)); return t; }
++#endif
++static int spu_lean_wrch(spu_context* ctx, uint32_t channel, uint32_t v)
++{
++    int on = s_lean_on;
++    if (on < 0) on = spu_lean_init();
++    if (!on || g_spu_dma_mode != 1 || g_barrier_sync_watch) return 0;
++    if (ctx->dma_npend) LEAN_NO(LD_NPEND);
++    const uint32_t ph = ctx->pc_hint;
++#ifdef SPU_LEAN_TIMED
++    extern int f360_spu_dma_watched(const void* ctx);
++    extern void f360_spu_dma_note(const void* ctx, int is_cmd, uint32_t bytes, uint32_t ticks);
++    const int watched = f360_spu_dma_watched(ctx);
++    const uint32_t t0 = watched ? spu_lean_tb() : 0u;
++#endif
++    if (channel == MFC_WrTagUpdate) {
++        if (v && (ctx->event_mask & 1u)) LEAN_NO(LD_TAGEV);   /* the tag event's producer is the long way's */
++        /* hw58: the tag update's marker (spu_wrch_u32's) while it runs; hw56b put its engine lookups on the block */
++        if (ph) ctx->pc_hint = 0x3E000u | ((MFC_WrTagUpdate & 0x7Fu) << 4);
++        mfc_engine* const eng = spu_lean_eng(ctx);
++        if (!eng) { if (ph) ctx->pc_hint = ph; return 0; }
++        ctx->mfc_tag_status = eng->tag_completed & ctx->mfc_tag_mask;
++#ifdef SPU_LEAN_TIMED
++        if (watched) f360_spu_dma_note(ctx, 0, ctx->mfc_size, spu_lean_tb() - t0);
++#endif
++        if (ph) ctx->pc_hint = ph;
++        return 1;
++    }
++    const uint32_t bit = 1u << (ctx->mfc_tag & 31u);
++    if (ctx->mfc_eah) LEAN_NO(LD_EAH);
++    if (ctx->list_stall_mask & bit) LEAN_NO(LD_STALL);
++    if (ctx->image_id == 22 || (ctx->image_id == 2 && ctx->mfc_lsa == 0xC00u)) LEAN_NO(LD_PROBE);   /* the cri and WWS probes */
++    { extern uint32_t ppu_vm_size; if (!vm_base && !ppu_vm_size) return 0; }
++    const uint32_t kind = mfc_lean_kind(v);
++    const int is_list = !kind && (v == 0x44u || v == 0x45u || v == 0x46u || v == 0x24u || v == 0x25u || v == 0x26u);
++    if (!kind && !is_list) { s_lean_cmd[ctx->image_id & 31u] = v; LEAN_NO(LD_KIND); }
++    /* spu_wrch_u32's marker, for the sampler (hw58: from the engine lookup on, which hw56b's samples put on the block) */
++    if (ph) ctx->pc_hint = 0x3E000u | ((MFC_Cmd & 0x7Fu) << 4);
++    mfc_engine* const eng = spu_lean_eng(ctx);
++    if (!eng) { if (ph) ctx->pc_hint = ph; return 0; }
++    int done;
++    int why = -1;
++    if (is_list) { done = spu_lean_list(ctx, eng, v, bit); if (done < 0) { why = -done; done = 0; } }
++    else {
++        const uint32_t lsa = ctx->mfc_lsa, ea = ctx->mfc_eal, size = ctx->mfc_size;
++        if (!spu_lean_fits(kind, lsa, ea, size)) {   /* hw56: the bitmap's miss apart */
++            extern uint8_t g_vm_page_bitmap[65536 / 8];
++            const uint32_t q0 = ea >> 16, q1 = (ea + size - 1u) >> 16;
++            why = (((g_vm_page_bitmap[q0 >> 3] >> (q0 & 7u)) & (g_vm_page_bitmap[q1 >> 3] >> (q1 & 7u))) & 1u) ? LD_FIT
++                                                                                                          : LD_PAGE;
++        }
++        else if (kind != 1u && spu_lean_lines_reserved(ea, size)) why = LD_RES;
++        else if (!spu_lean_fresh(ctx, ea, lsa)) why = LD_REPEAT;
++        done = why < 0;
++        if (done) {
++            if (kind == 1u) { memcpy(&ctx->ls[lsa], vm_base + ea, size); spu_lean_note_get(ctx, ea, lsa, size); }
++            else spu_lean_put_copy(ctx, lsa, ea, size);
++            eng->tag_completed |= bit;
++        }
++    }
++#ifdef SPU_LEAN_TIMED
++    if (done && watched) {
++        extern void f360_spu_dma_detail(const void* ctx, uint32_t cmd, uint32_t ea, uint32_t lsa, uint32_t size);
++        f360_spu_dma_note(ctx, 1, ctx->mfc_size, spu_lean_tb() - t0);
++        f360_spu_dma_detail(ctx, v, ctx->mfc_eal, ctx->mfc_lsa, ctx->mfc_size);
++    }
++#endif
++    if (ph) ctx->pc_hint = ph;
++    if (why >= 0) s_lean_decl[ctx->image_id & 31u][why]++;
++    else if (done) s_lean_took[ctx->image_id & 31u]++;
++    return done;
++}
++
++/* hw56: the declines since the last report, per image with any, each 10 s ([spuprof] lean way). */
++void f360_spu_lean_report(void (*out)(const char*))
++{
++    {   /* hw58: spu_mfc_job_end's work, and mfc_for past its cache (each takes the claim lock) */
++        uint32_t lk, kept, rel;
++        spu_mfc_lookup_counts(&lk, &kept, &rel);
++        char m[200];
++        snprintf(m, sizeof m, "[spuprof] MFC engines these 10 s: %u lookups the long way (the claim lock); job ends: "
++                 "%u kept the engine, %u released it", lk, kept, rel);
++        out(m);
++    }
++    for (unsigned im = 0; im < 32u; im++) {
++        uint32_t no = 0;
++        for (int r = 0; r < LD_N; r++) no += s_lean_decl[im][r];
++        if (!no) { s_lean_took[im] = 0; continue; }
++        char b[700];
++        int n = snprintf(b, sizeof b, "[spuprof] image %u, the lean way: took %u, declined %u:", im, s_lean_took[im], no);
++        for (int r = 0; r < LD_N && n < (int)sizeof b - 60; r++)
++            if (s_lean_decl[im][r]) n += snprintf(b + n, sizeof b - n, " %s %u;", k_lean_decl_name[r], s_lean_decl[im][r]);
++        if (s_lean_decl[im][LD_KIND] && n < (int)sizeof b - 40)
++            n += snprintf(b + n, sizeof b - n, " last other command 0x%02X", s_lean_cmd[im]);
++        out(b);
++        memset(s_lean_decl[im], 0, sizeof s_lean_decl[im]);
++        s_lean_took[im] = 0;
++    }
++}
++#ifdef SPU_LEAN_TIMED
++/* forever360 (hw55): the channel ops once, on a context of their own, the lean way and the way before (s_lean_on 0):
++ * what each costs when nothing else is in the way, against the game's own numbers ([spuprof] job image N: DMA) */
++void f360_spu_channel_bench(void (*out)(const char*))
++{
++    spu_context* const c = spu_context_alloc(1);
++    uint8_t* const raw = (uint8_t*)malloc((64u << 10) + 128u);
++    if (!c || !raw) { free(raw); spu_context_free(c); return; }
++    uint8_t* const buf = (uint8_t*)(((uintptr_t)raw + 127u) & ~(uintptr_t)127u);
++    memset(buf, 0x5A, 64u << 10);
++    const uint32_t ea = (uint32_t)(uintptr_t)buf;
++    c->ls = c->ls_store;
++    c->image_id = 5;
++    for (uint32_t k = 0; k < 8; k++) {   /* a list of 8 x 64 bytes at LS 0x3F000 */
++        const uint32_t el = 0x3F000u + k * 8u, w0 = 64u, eal = ea + 0x8000u + k * 256u;
++        for (int b = 0; b < 4; b++) { c->ls[el + b] = (uint8_t)(w0 >> (24 - 8 * b)); c->ls[el + 4 + b] = (uint8_t)(eal >> (24 - 8 * b)); }
++    }
++    const int saved = s_lean_on < 0 ? spu_lean_init() : s_lean_on;
++    double r[2][5];
++    for (int pass = 0; pass < 2; pass++) {
++        s_lean_on = pass ? 0 : saved;
++        c->mfc_eah = 0; c->mfc_tag = 1;
++        c->mfc_lsa = 0x10000u; c->mfc_eal = ea; c->mfc_size = 64u;   /* the page bitmap filled by a first command */
++        spu_wrch_u32(c, MFC_Cmd, 0x40u);
++        uint32_t t0 = spu_lean_tb();
++        for (uint32_t i = 0; i < 2000u; i++) {
++            c->mfc_lsa = 0x10000u + ((i & 63u) << 7); c->mfc_eal = ea + ((i & 63u) << 7); c->mfc_size = 64u;
++            spu_wrch_u32(c, MFC_Cmd, 0x40u);
++        }
++        r[pass][0] = (spu_lean_tb() - t0) / 49.875 * 1000.0 / 2000.0;
++        t0 = spu_lean_tb();
++        for (uint32_t i = 0; i < 500u; i++) {
++            c->mfc_lsa = 0x20000u + ((i & 7u) << 12); c->mfc_eal = ea + ((i & 7u) << 12); c->mfc_size = 4096u;
++            spu_wrch_u32(c, MFC_Cmd, 0x40u);
++        }
++        r[pass][1] = (spu_lean_tb() - t0) / 49.875 * 1000.0 / 500.0;
++        t0 = spu_lean_tb();
++        for (uint32_t i = 0; i < 2000u; i++) {
++            c->mfc_lsa = 0x10000u + ((i & 63u) << 7); c->mfc_eal = ea + 0x8000u + ((i & 63u) << 7); c->mfc_size = 64u;
++            spu_wrch_u32(c, MFC_Cmd, 0x20u);
++        }
++        r[pass][2] = (spu_lean_tb() - t0) / 49.875 * 1000.0 / 2000.0;
++        t0 = spu_lean_tb();
++        for (uint32_t i = 0; i < 2000u; i++) {
++            spu_wrch_u32(c, MFC_WrTagMask, 2u);
++            spu_wrch_u32(c, MFC_WrTagUpdate, 2u);
++            (void)spu_rdch_u32(c, MFC_RdTagStat);
++        }
++        r[pass][3] = (spu_lean_tb() - t0) / 49.875 * 1000.0 / 2000.0;
++        t0 = spu_lean_tb();
++        for (uint32_t i = 0; i < 500u; i++) {
++            c->mfc_lsa = 0x30000u + ((i & 7u) << 10); c->mfc_eal = 0x3F000u; c->mfc_size = 64u;
++            spu_wrch_u32(c, MFC_Cmd, 0x44u);
++        }
++        r[pass][4] = (spu_lean_tb() - t0) / 49.875 * 1000.0 / 500.0;
++    }
++    s_lean_on = saved;
++    char b[480];
++    snprintf(b, sizeof b, "[bench] SPU channel ops, ns each, the lean way (hw55) / the way before: a 64-byte GET %.0f / %.0f, "
++             "a 4 KB GET %.0f / %.0f, a 64-byte PUT %.0f / %.0f, a tag wait (mask, update, status read) %.0f / %.0f, a list "
++             "GET of 8 x 64 bytes %.0f / %.0f (lean channel path %s)", r[0][0], r[1][0], r[0][1], r[1][1], r[0][2], r[1][2],
++             r[0][3], r[1][3], r[0][4], r[1][4], saved ? "on" : "off");
++    out(b);
++    spu_mfc_release(c);
++    spu_context_free(c);
++    free(raw);
++}
++#endif
++
+ void spu_trace_rt(spu_context* ctx, uint32_t rt)
+ {
+     if (s_trace_suppress) return;          /* paired _pc line was gated out */
+diff --git a/runtime/spu/tests/test_mfc_resume_elements.c b/runtime/spu/tests/test_mfc_resume_elements.c
+index 2a930b50..2ec9e896 100644
+--- a/runtime/spu/tests/test_mfc_resume_elements.c
++++ b/runtime/spu/tests/test_mfc_resume_elements.c
+@@ -17,6 +17,8 @@ int g_cri_video_dma;
+ uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
+ uint32_t g_barrier_sync_watch;
+ void (*g_spu_put_hook)(uint32_t, uint32_t);
++void (*g_spu_put_pre_hook)(uint32_t, uint32_t);
++uint32_t g_vm_wt_lo, g_vm_wt_hi;
+ void* volatile g_sn_defer_ctx;
+ volatile unsigned g_sn_defer;
+ unsigned long long ps3_ms_now(void) { return 0; }
+diff --git a/runtime/spu/tests/test_spu_poison_scan.c b/runtime/spu/tests/test_spu_poison_scan.c
+index 710392d8..f3c98a48 100644
+--- a/runtime/spu/tests/test_spu_poison_scan.c
++++ b/runtime/spu/tests/test_spu_poison_scan.c
+@@ -18,6 +18,8 @@ int g_cri_video_dma;
+ uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
+ uint32_t g_barrier_sync_watch;
+ void (*g_spu_put_hook)(uint32_t, uint32_t);
++void (*g_spu_put_pre_hook)(uint32_t, uint32_t);
++uint32_t g_vm_wt_lo, g_vm_wt_hi;
+ void* volatile g_sn_defer_ctx;
+ volatile unsigned g_sn_defer;
+ unsigned long long ps3_ms_now(void) { return 0; }

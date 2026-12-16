@@ -1,0 +1,16 @@
+--- a/src/log.c
++++ b/src/log.c
+@@ -155,6 +155,13 @@
+ 	open_net_log(net_note, sizeof net_note);
+ 	char name[LOG_NAME_BYTES];
+ 	log_name(name, sizeof name);
++	// forever360: the last run's log, kept beside the title as <name>.prev.log: a run that froze was overwritten by
++	// the next boot (hw17). A relative name is in game:\, the first folder below.
++	{
++		char previous[LOG_NAME_BYTES + 8];
++		(void)snprintf(previous, sizeof previous, "%.*s.prev.log", (int)(strlen(name) - 4), name);
++		(void)rename(name, previous);
++	}
+ 	NTSTATUS status = STATUS_NOT_IMPLEMENTED;
+ 	for (size_t i = 0; i < sizeof(log_folders) / sizeof(log_folders[0]); i++) {
+ 		char path[LOG_PATH_BYTES];

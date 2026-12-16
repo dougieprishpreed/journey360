@@ -1,0 +1,18 @@
+--- a/src/profile.c
++++ b/src/profile.c
+@@ -803,3 +803,15 @@
+ 		logged_counts[c] = counts[c];
+ 	}
+ }
++
++// forever360: the passes of the presents from the next one traced again, as when the third busy 10 s log arms it, for a
++// port that sees its frame change (a new screen); a trace armed or being kept goes on as it is.
++void v4x_profile_trace_arm(void)
++{
++	if (trace_state == TRACE_ARMED || trace_state == TRACE_RECORDING)
++		return;
++	trace_count = 0;
++	trace_presents = 0;
++	pass = NULL;
++	trace_state = TRACE_ARMED;
++}

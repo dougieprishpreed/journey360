@@ -1,0 +1,36 @@
+diff --git a/include/xsdk/log.h b/include/xsdk/log.h
+index 4ab7bf5..86d6f58 100644
+--- a/include/xsdk/log.h
++++ b/include/xsdk/log.h
+@@ -21,6 +21,8 @@ void xsdk_log_write_bytes(const char *bytes, size_t length_bytes);
+ // dbgprint.txt is beside the .xex: on the console DbgPrint costs milliseconds a line (docs/HARDWARE.md, "The log over
+ // the network, milestone 53").
+ bool xsdk_log_set_dbgprint(bool on);
++// forever360: the log's file flushed to the drive (a freeze keeps only what the drive has).
++void xsdk_log_flush(void);
+ void xsdk_log_close(void);
+ 
+ #ifdef __cplusplus
+diff --git a/src/log.c b/src/log.c
+index 921616d..be9fe57 100644
+--- a/src/log.c
++++ b/src/log.c
+@@ -218,6 +218,18 @@ void xsdk_log_write_bytes(const char *bytes, size_t length_bytes)
+ 	RtlLeaveCriticalSection(&log_lock);
+ }
+ 
++// forever360: what's been written, out of the file system's cache onto the drive. A console that freezes keeps
++// what the drive had: the cache can hold the last seconds of lines, the ones that say where it stopped.
++void xsdk_log_flush(void)
++{
++	RtlEnterCriticalSection(&log_lock);
++	if (log_file) {
++		IO_STATUS_BLOCK io_status;
++		(void)NtFlushBuffersFile(log_file, &io_status);
++	}
++	RtlLeaveCriticalSection(&log_lock);
++}
++
+ void xsdk_log_close(void)
+ {
+ 	RtlEnterCriticalSection(&log_lock);

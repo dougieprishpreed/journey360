@@ -1,0 +1,402 @@
+/* journey360: firmware the game needs that ps3recomp doesn't provide.
+ *
+ * - sysPrxForUser's module loader. Journey loads two PRX modules of its own from USRDIR/Data/Prx (elfUAGold,
+ *   HotLoadUAGold). rh_load already placed and patched both (rehost.c), so loading one finds it by name and
+ *   starting one runs its own module_start.
+ * - The modules' imports: 56 functions of the firmware's sys_libc, sys_libm and sys_libstdcxx (names from their
+ *   NIDs). ps3recomp has none of these libraries; the EBOOT links its own C library statically.
+ * - Small stubs for imports ps3recomp lacks (cellRec, _sys_spu_printf_*, cellVideoOutGetScreenSize).
+ *
+ * Guest memory is identity-mapped (rehost.h), so guest pointers are host pointers here. */
+#include "ppu_recomp.h"
+#include "rehost.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void ps3_hle_register_ctx(uint32_t nid, const char* name, void (*fn)(ppu_context*));
+extern uint64_t ppu_guest_call(uint32_t opd, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                               uint64_t a5, uint64_t a6, uint64_t a7);
+extern void* _sys_memalign(uint32_t align, uint32_t size);   /* ps3recomp sysPrxForUser.c: the guest heap */
+extern int32_t _sys_free(void* ptr);
+
+#define G(a) ((void*)(uintptr_t)(uint32_t)(a))
+static void ret(ppu_context* c, uint64_t v) { c->gpr[3] = v; }
+static void ret_s32(ppu_context* c, int32_t v) { c->gpr[3] = (uint64_t)(int64_t)v; }
+
+/* ---- the PRX loader ------------------------------------------------------------------------------------------ */
+enum { PRX_ID_BASE = 0x23000100u };
+#define CELL_PRX_ERROR_UNKNOWN_MODULE 0x8001112Eu
+#define CELL_PRX_ERROR_ALREADY_STARTED 0x80011133u
+#define CELL_PRX_ERROR_NOT_STARTED 0x80011134u
+
+static rh_module* mod_by_id(uint32_t id)
+{
+    const uint32_t i = id - PRX_ID_BASE;
+    return i < g_rh_nmod ? &g_rh_mod[i] : NULL;
+}
+
+/* sys_prx_load_module(path, flags, opt): the module whose file name the path ends in. */
+static void hle_prx_load_module(ppu_context* c)
+{
+    const char* path = (const char*)G(c->gpr[3]);
+    const char* base = path ? path : "";
+    for (const char* p = base; *p; p++) if (*p == '/') base = p + 1;
+    for (unsigned i = 0; i < g_rh_nmod; i++) {
+        const size_t n = strlen(g_rh_mod[i].name);
+        if (!strncmp(base, g_rh_mod[i].name, n) && base[n] == '.') {
+            g_rh_mod[i].loaded = 1;
+            fprintf(stderr, "[j360] sys_prx_load_module %s -> 0x%08X\n", path, PRX_ID_BASE + i);
+            ret(c, PRX_ID_BASE + i);
+            return;
+        }
+    }
+    fprintf(stderr, "[j360] sys_prx_load_module %s: no such module\n", path ? path : "(null)");
+    ret_s32(c, (int32_t)CELL_PRX_ERROR_UNKNOWN_MODULE);
+}
+
+/* sys_prx_start_module(id, args, argp, modres, flags, opt): module_start(args, argp), its result into *modres. */
+static void hle_prx_start_module(ppu_context* c)
+{
+    rh_module* m = mod_by_id((uint32_t)c->gpr[3]);
+    if (!m) { ret_s32(c, (int32_t)CELL_PRX_ERROR_UNKNOWN_MODULE); return; }
+    if (m->started) { ret_s32(c, (int32_t)CELL_PRX_ERROR_ALREADY_STARTED); return; }
+    const uint64_t args = c->gpr[4], argp = c->gpr[5];
+    const uint32_t modres = (uint32_t)c->gpr[6];
+    int32_t r = 0;
+    m->started = 1;
+    if (m->start_opd) r = (int32_t)ppu_guest_call(m->start_opd, args, argp, 0, 0, 0, 0, 0, 0);
+    fprintf(stderr, "[j360] %s: module_start -> %d\n", m->name, (int)r);
+    if (modres) vm_write32(modres, (uint32_t)r);
+    ret(c, 0);
+}
+
+static void hle_prx_stop_module(ppu_context* c)
+{
+    rh_module* m = mod_by_id((uint32_t)c->gpr[3]);
+    if (!m) { ret_s32(c, (int32_t)CELL_PRX_ERROR_UNKNOWN_MODULE); return; }
+    if (!m->started) { ret_s32(c, (int32_t)CELL_PRX_ERROR_NOT_STARTED); return; }
+    const uint32_t modres = (uint32_t)c->gpr[6];
+    int32_t r = 0;
+    if (m->stop_opd) r = (int32_t)ppu_guest_call(m->stop_opd, c->gpr[4], c->gpr[5], 0, 0, 0, 0, 0, 0);
+    m->started = 0;
+    fprintf(stderr, "[j360] %s: module_stop -> %d\n", m->name, (int)r);
+    if (modres) vm_write32(modres, (uint32_t)r);
+    ret(c, 0);
+}
+
+/* Unloading keeps the image where it is: a later load finds it again (its data as the module left it, which a fresh
+ * load wouldn't; the game loads each once). */
+static void hle_prx_unload_module(ppu_context* c)
+{
+    rh_module* m = mod_by_id((uint32_t)c->gpr[3]);
+    if (m) m->loaded = 0;
+    ret_s32(c, m ? 0 : (int32_t)CELL_PRX_ERROR_UNKNOWN_MODULE);
+}
+
+static void hle_ok(ppu_context* c) { ret(c, 0); }
+
+/* ---- printf for guest arguments ---------------------------------------------------------------------------------
+ * The ELF64 ABI passes a variadic call's arguments in 8-byte slots, r3-r10 then the caller's parameter save area
+ * (sp + 48 + 8 * slot); doubles go in the slot too (as well as in an FPR). The PS3 is ILP32: int, long and pointers
+ * are the slot's low word, long long its whole. */
+typedef struct { ppu_context* c; unsigned slot; } va_guest;
+
+static uint64_t va_next(va_guest* v)
+{
+    const unsigned s = v->slot++;
+    if (s < 8) return v->c->gpr[3 + s];
+    return vm_read64((uint32_t)v->c->gpr[1] + 48u + 8u * s);
+}
+
+static int j360_vformat(char* out, size_t cap, const char* fmt, va_guest* va)
+{
+    size_t n = 0;
+#define PUT(ch) do { if (n + 1 < cap) out[n] = (ch); n++; } while (0)
+    for (const char* f = fmt; *f; f++) {
+        if (*f != '%') { PUT(*f); continue; }
+        char spec[32];
+        size_t k = 0;
+        spec[k++] = '%';
+        f++;
+        while (*f && strchr("-+ #0", *f) && k < 8) spec[k++] = *f++;
+        if (*f == '*') { k += (size_t)snprintf(spec + k, sizeof spec - k, "%d", (int)(int32_t)va_next(va)); f++; }
+        else while (*f >= '0' && *f <= '9' && k < 16) spec[k++] = *f++;
+        if (*f == '.') {
+            spec[k++] = *f++;
+            if (*f == '*') { k += (size_t)snprintf(spec + k, sizeof spec - k, "%d", (int)(int32_t)va_next(va)); f++; }
+            else while (*f >= '0' && *f <= '9' && k < 24) spec[k++] = *f++;
+        }
+        int lng = 0;   /* 2 = 64-bit */
+        for (;; f++) {
+            if (*f == 'h') continue;
+            if (*f == 'l') { if (f[1] == 'l') { lng = 2; f++; } continue; }
+            if (*f == 'q' || *f == 'j' || *f == 'L') { lng = 2; continue; }
+            if (*f == 'z' || *f == 't') continue;
+            break;
+        }
+        const char conv = *f;
+        if (!conv) break;
+        char tmp[512];
+        int w = 0;
+        switch (conv) {
+        case 'd': case 'i': {
+            const uint64_t a = va_next(va);
+            const long long v = lng == 2 ? (long long)a : (long long)(int32_t)a;
+            spec[k++] = 'l'; spec[k++] = 'l'; spec[k++] = conv; spec[k] = 0;
+            w = snprintf(tmp, sizeof tmp, spec, v);
+            break; }
+        case 'u': case 'x': case 'X': case 'o': {
+            const uint64_t a = va_next(va);
+            const unsigned long long v = lng == 2 ? a : (uint32_t)a;
+            spec[k++] = 'l'; spec[k++] = 'l'; spec[k++] = conv; spec[k] = 0;
+            w = snprintf(tmp, sizeof tmp, spec, v);
+            break; }
+        case 'p': {
+            w = snprintf(tmp, sizeof tmp, "0x%08x", (uint32_t)va_next(va));
+            break; }
+        case 'c': {
+            spec[k++] = 'c'; spec[k] = 0;
+            w = snprintf(tmp, sizeof tmp, spec, (int)(uint8_t)va_next(va));
+            break; }
+        case 's': {
+            const uint32_t a = (uint32_t)va_next(va);
+            spec[k++] = 's'; spec[k] = 0;
+            const char* s = a ? (const char*)G(a) : "(null)";
+            /* a long string goes straight to the output (tmp holds 512) */
+            if (k == 2) { for (; *s; s++) PUT(*s); continue; }
+            w = snprintf(tmp, sizeof tmp, spec, s);
+            break; }
+        case 'e': case 'E': case 'f': case 'F': case 'g': case 'G': case 'a': case 'A': {
+            const uint64_t a = va_next(va);
+            double d;
+            memcpy(&d, &a, 8);
+            spec[k++] = conv; spec[k] = 0;
+            w = snprintf(tmp, sizeof tmp, spec, d);
+            break; }
+        case 'n': {
+            const uint32_t a = (uint32_t)va_next(va);
+            if (a) vm_write32(a, (uint32_t)n);
+            continue; }
+        case '%': PUT('%'); continue;
+        default: PUT('%'); PUT(conv); continue;
+        }
+        if (w > (int)sizeof tmp - 1) w = (int)sizeof tmp - 1;
+        for (int i = 0; i < w; i++) PUT(tmp[i]);
+    }
+    if (cap) out[n < cap ? n : cap - 1] = 0;
+#undef PUT
+    return (int)n;
+}
+
+/* ---- sys_libc ---------------------------------------------------------------------------------------------------- */
+static void hle_memcpy(ppu_context* c) { memcpy(G(c->gpr[3]), G(c->gpr[4]), (uint32_t)c->gpr[5]); }   /* r3 = dst */
+static void hle_memmove(ppu_context* c) { memmove(G(c->gpr[3]), G(c->gpr[4]), (uint32_t)c->gpr[5]); }
+static void hle_memset(ppu_context* c) { memset(G(c->gpr[3]), (int)c->gpr[4], (uint32_t)c->gpr[5]); }
+static void hle_memcmp(ppu_context* c) { ret_s32(c, memcmp(G(c->gpr[3]), G(c->gpr[4]), (uint32_t)c->gpr[5])); }
+static void hle_memchr(ppu_context* c)
+{
+    const uint8_t* p = (const uint8_t*)memchr(G(c->gpr[3]), (int)c->gpr[4], (uint32_t)c->gpr[5]);
+    ret(c, p ? (uint32_t)(uintptr_t)p : 0);
+}
+static void hle_strlen(ppu_context* c) { ret(c, (uint32_t)strlen((const char*)G(c->gpr[3]))); }
+static void hle_strcpy(ppu_context* c) { strcpy((char*)G(c->gpr[3]), (const char*)G(c->gpr[4])); }
+static void hle_strncpy(ppu_context* c) { strncpy((char*)G(c->gpr[3]), (const char*)G(c->gpr[4]), (uint32_t)c->gpr[5]); }
+static void hle_strcmp(ppu_context* c) { ret_s32(c, strcmp((const char*)G(c->gpr[3]), (const char*)G(c->gpr[4]))); }
+static void hle_strcspn(ppu_context* c) { ret(c, (uint32_t)strcspn((const char*)G(c->gpr[3]), (const char*)G(c->gpr[4]))); }
+static void hle_strstr(ppu_context* c)
+{
+    const char* p = strstr((const char*)G(c->gpr[3]), (const char*)G(c->gpr[4]));
+    ret(c, p ? (uint32_t)(uintptr_t)p : 0);
+}
+static void hle_sprintf(ppu_context* c)
+{
+    va_guest va = { c, 2 };
+    ret_s32(c, j360_vformat((char*)G(c->gpr[3]), 0x10000, (const char*)G(c->gpr[4]), &va));
+}
+static void hle_snprintf(ppu_context* c)
+{
+    va_guest va = { c, 3 };
+    ret_s32(c, j360_vformat((char*)G(c->gpr[3]), (uint32_t)c->gpr[4], (const char*)G(c->gpr[5]), &va));
+}
+/* The C library's rand: the C standard's sample generator (RAND_MAX 32767). */
+static uint32_t s_rand_seed = 1;
+static void hle_rand(ppu_context* c)
+{
+    s_rand_seed = s_rand_seed * 1103515245u + 12345u;
+    ret(c, (s_rand_seed >> 16) & 0x7FFFu);
+}
+static void hle_srand(ppu_context* c) { s_rand_seed = (uint32_t)c->gpr[3]; }
+
+static void* guest_alloc(uint32_t size, uint32_t align)
+{
+    if (align < 16) align = 16;
+    return _sys_memalign(align, size ? size : 1);
+}
+static void hle_free(ppu_context* c) { if ((uint32_t)c->gpr[3]) _sys_free(G(c->gpr[3])); }
+/* mspace_memalign(mspace, align, size): every mspace is the one guest heap. */
+static void hle_mspace_memalign(ppu_context* c)
+{
+    ret(c, (uint32_t)(uintptr_t)guest_alloc((uint32_t)c->gpr[5], (uint32_t)c->gpr[4]));
+}
+
+/* Guest blocks the C library hands out once: localeconv's struct and its strings, the multibyte states. */
+static uint32_t s_static_block;
+static uint32_t static_block(void)
+{
+    if (!s_static_block) {
+        s_static_block = (uint32_t)(uintptr_t)guest_alloc(0x400, 16);
+        memset(G(s_static_block), 0, 0x400);
+        /* the "C" locale's lconv: ten char* (decimal_point ".", the rest ""), then CHAR_MAX bytes */
+        const uint32_t dot = s_static_block + 0x100, empty = s_static_block + 0x104;
+        vm_write32(dot, 0x2E000000u);
+        for (unsigned i = 0; i < 10; i++) vm_write32(s_static_block + 4 * i, i == 0 ? dot : empty);
+        memset(G(s_static_block + 40), 0x7F, 8);
+    }
+    return s_static_block;
+}
+static void hle_localeconv(ppu_context* c) { ret(c, static_block()); }
+static void hle_getpmbstate(ppu_context* c) { ret(c, static_block() + 0x200); }
+static void hle_getpwcstate(ppu_context* c) { ret(c, static_block() + 0x210); }
+static void hle_nop(ppu_context* c) { (void)c; }
+
+/* ---- sys_libm: float arguments in f1, f2; an int after one float in r4 (slots are positional) ------------------- */
+static float F1(ppu_context* c) { return (float)c->fpr[1]; }
+static float F2(ppu_context* c) { return (float)c->fpr[2]; }
+static void retf(ppu_context* c, float v) { c->fpr[1] = (double)v; }
+static void hle_floorf(ppu_context* c) { retf(c, floorf(F1(c))); }
+static void hle_atanf(ppu_context* c) { retf(c, atanf(F1(c))); }
+static void hle_asinf(ppu_context* c) { retf(c, asinf(F1(c))); }
+static void hle_acosf(ppu_context* c) { retf(c, acosf(F1(c))); }
+static void hle_tanf(ppu_context* c) { retf(c, tanf(F1(c))); }
+static void hle_atan2f(ppu_context* c) { retf(c, atan2f(F1(c), F2(c))); }
+static void hle_powf(ppu_context* c) { retf(c, powf(F1(c), F2(c))); }
+/* _FSin(x, qoff): sin for qoff 0, cos for 1 (the quadrant offset Dinkumware's sinf/cosf pass). */
+static void hle_fsin(ppu_context* c) { retf(c, ((uint32_t)c->gpr[4] & 1u) ? cosf(F1(c)) : sinf(F1(c))); }
+
+/* ---- sys_libstdcxx ---------------------------------------------------------------------------------------------- */
+static void hle_new(ppu_context* c) { ret(c, (uint32_t)(uintptr_t)guest_alloc((uint32_t)c->gpr[3], 16)); }
+static void hle_new_aligned(ppu_context* c)
+{
+    ret(c, (uint32_t)(uintptr_t)guest_alloc((uint32_t)c->gpr[3], (uint32_t)c->gpr[4]));
+}
+/* The iostream and locale machinery. The modules' static constructors reach the first group; the rest are logged,
+ * as a module that really formats through a stream would need the firmware's facets. */
+static void hle_logged(ppu_context* c, const char* what)
+{
+    static int n;
+    if (n++ < 40) fprintf(stderr, "[j360] libstdcxx %s (this 0x%08X, lr guest 0x%08X)\n", what, (uint32_t)c->gpr[3],
+                          rh_guest_code(c->lr));
+}
+/* locale(): a locale object holds one pointer, to its implementation; a zeroed one has no facets. */
+static uint32_t s_locimp;
+static void hle_locale_ctor(ppu_context* c)
+{
+    hle_logged(c, "locale::locale()");
+    if (!s_locimp) { s_locimp = (uint32_t)(uintptr_t)guest_alloc(0x100, 16); memset(G(s_locimp), 0, 0x100); }
+    vm_write32((uint32_t)c->gpr[3], s_locimp);
+}
+static void hle_getfacet(ppu_context* c) { hle_logged(c, "locale::_Getfacet"); ret(c, 0); }
+static void hle_locinfo_ctor(ppu_context* c) { hle_logged(c, "_Locinfo::_Locinfo(const char*)"); }
+static void hle_facet_register(ppu_context* c) { hle_logged(c, "locale::facet::_Register"); }
+static void hle_ios_init(ppu_context* c) { hle_logged(c, "ios_base::_Init"); }
+static void hle_ios_clear(ppu_context* c) { hle_logged(c, "ios_base::clear"); }
+static void hle_ios_dtor(ppu_context* c) { hle_logged(c, "ios_base::~ios_base"); }
+static void hle_xlen(ppu_context* c) { hle_logged(c, "_String_base::_Xlen (length_error)"); abort(); }
+static void hle_xran(ppu_context* c) { hle_logged(c, "_String_base::_Xran (out_of_range)"); abort(); }
+
+/* ---- imports ps3recomp lacks ------------------------------------------------------------------------------------ */
+/* cellRec (gameplay video recording): not available. */
+#define CELL_REC_ERROR_NOT_SUPPORTED 0x8002C1F0u   /* placeholder code in cellRec's range: negative, so it fails */
+static void hle_rec_fail(ppu_context* c)
+{
+    static int n;
+    if (n++ < 4) fprintf(stderr, "[j360] cellRec unavailable\n");
+    ret_s32(c, (int32_t)CELL_REC_ERROR_NOT_SUPPORTED);
+}
+static void hle_rec_query(ppu_context* c) { ret(c, 0x100000); }
+/* cellVideoOutGetScreenSize: no 3D display (what a 2D TV answers). */
+static void hle_screen_size(ppu_context* c) { ret_s32(c, (int32_t)0x8002B22Du /* VALUE_IS_NOT_SET */); }
+
+void j360_hle_register(void)
+{
+    static const struct { uint32_t nid; const char* name; void (*fn)(ppu_context*); } k[] = {
+        { 0x26090058u, "sys_prx_load_module", hle_prx_load_module },
+        { 0x9F18429Du, "sys_prx_start_module", hle_prx_start_module },
+        { 0x80FB0C19u, "sys_prx_stop_module", hle_prx_stop_module },
+        { 0xF0AECE0Du, "sys_prx_unload_module", hle_prx_unload_module },
+        { 0x42B23552u, "sys_prx_register_library", hle_ok },
+        { 0xD0EA47A7u, "sys_prx_unregister_library", hle_ok },
+        { 0x45FE2FCEu, "_sys_spu_printf_initialize", hle_ok },
+        { 0xDD3B27ACu, "_sys_spu_printf_finalize", hle_ok },
+        { 0x39651E01u, "cellRecOpen", hle_rec_fail },
+        { 0x4AC76585u, "cellRecClose", hle_rec_fail },
+        { 0x964CD1B8u, "cellRecStart", hle_rec_fail },
+        { 0x5B45439Du, "cellRecStop", hle_rec_fail },
+        { 0xDBF22BD1u, "cellRecQueryMemSize", hle_rec_query },
+        { 0xFAA275A4u, "cellVideoOutGetScreenSize", hle_screen_size },
+        /* sys_libc */
+        { 0x831D70A5u, "memcpy", hle_memcpy },
+        { 0x5B162B7Fu, "memmove", hle_memmove },
+        { 0x5909E3C4u, "memset", hle_memset },
+        { 0xC3E14CBEu, "memcmp", hle_memcmp },
+        { 0xCBAC7AD7u, "memchr", hle_memchr },
+        { 0x2F45D39Cu, "strlen", hle_strlen },
+        { 0x04A183FCu, "strcpy", hle_strcpy },
+        { 0x8AB0ABC6u, "strncpy", hle_strncpy },
+        { 0x3D85D6F8u, "strcmp", hle_strcmp },
+        { 0xF7908E27u, "strcspn", hle_strcspn },
+        { 0xC5C09834u, "strstr", hle_strstr },
+        { 0x273B9711u, "sprintf", hle_sprintf },
+        { 0x3A840AE3u, "snprintf", hle_snprintf },
+        { 0x15BDCC00u, "rand", hle_rand },
+        { 0x0D2A593Bu, "srand", hle_srand },
+        { 0x77A602DDu, "free", hle_free },
+        { 0xBA62681Fu, "mspace_memalign", hle_mspace_memalign },
+        { 0x1098A99Du, "localeconv", hle_localeconv },
+        { 0x53EB43A1u, "_Getpmbstate", hle_getpmbstate },
+        { 0x59C1BB1Fu, "_Getpwcstate", hle_getpwcstate },
+        { 0x7028DEA9u, "_Locksyslock", hle_nop },
+        { 0x34E7C97Eu, "_Unlocksyslock", hle_nop },
+        /* sys_libm */
+        { 0x23B985F7u, "floorf", hle_floorf },
+        { 0x3C057FBDu, "atanf", hle_atanf },
+        { 0x411434BBu, "asinf", hle_asinf },
+        { 0xDECE76A6u, "acosf", hle_acosf },
+        { 0x705D9E24u, "f_acosf", hle_acosf },
+        { 0xFB932A56u, "atan2f", hle_atan2f },
+        { 0xABDCCC7Au, "f_atan2f", hle_atan2f },
+        { 0x4DDB926Bu, "powf", hle_powf },
+        { 0x00FDE072u, "f_powf", hle_powf },
+        { 0xED9D1AC5u, "f_tanf", hle_tanf },
+        { 0xB5E28191u, "_FSin", hle_fsin },
+        /* sys_libstdcxx */
+        { 0x83B2CC6Fu, "operator new(unsigned)", hle_new },
+        { 0xF58E83A5u, "operator new[](unsigned)", hle_new },
+        { 0xED3DA02Bu, "operator new(unsigned, unsigned)", hle_new_aligned },
+        { 0xD84B3689u, "operator delete(void*)", hle_free },
+        { 0x045E124Au, "operator delete[](void*)", hle_free },
+        { 0x75824DE0u, "std::_Mutex::_Mutex()", hle_nop },
+        { 0x1C3F1C4Fu, "std::_Mutex::~_Mutex()", hle_nop },
+        { 0x577C2695u, "std::_Mutex::_Lock()", hle_nop },
+        { 0xD356AEFDu, "std::_Mutex::_Unlock()", hle_nop },
+        { 0x4BDA379Au, "std::ios_base::Init::Init()", hle_nop },
+        { 0x186BCC94u, "std::ios_base::Init::~Init()", hle_nop },
+        { 0x8FA764F3u, "std::_Winit::_Winit()", hle_nop },
+        { 0xC612A38Eu, "std::_Winit::~_Winit()", hle_nop },
+        { 0x660882E8u, "std::locale::locale()", hle_locale_ctor },
+        { 0x0091A3FDu, "std::locale::_Getfacet(unsigned) const", hle_getfacet },
+        { 0x605131D5u, "std::_Locinfo::_Locinfo(const char*)", hle_locinfo_ctor },
+        { 0x5119680Bu, "std::_Locinfo::~_Locinfo()", hle_nop },
+        { 0xE2B2AC5Au, "std::locale::facet::_Register()", hle_facet_register },
+        { 0x3697BBD3u, "std::ios_base::_Init()", hle_ios_init },
+        { 0x4952490Eu, "std::ios_base::clear(iostate, bool)", hle_ios_clear },
+        { 0xD8B23008u, "std::ios_base::~ios_base()", hle_ios_dtor },
+        { 0x683CA70Au, "std::_String_base::_Xlen() const", hle_xlen },
+        { 0xC7931798u, "std::_String_base::_Xran() const", hle_xran },
+    };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) ps3_hle_register_ctx(k[i].nid, k[i].name, k[i].fn);
+}

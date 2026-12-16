@@ -1,0 +1,153 @@
+forever360 (hw43): the heap in 64 KB pages where the title asks (xsdk_heap_large_pages, weak): sbrk's reservation
+and commits, and the blocks malloc maps apart (256 KB up). The Xenon's TLB holds 16 times the memory in them (hw40's
+bench: a random load over 8 MB ~190 ns against ~300, a store ~30 against ~130). A 64 KB-page commit can fail later
+where 4 KB pages would not; newlib's malloc takes new sbrk memory only above what it has, so from then on the heap goes
+on in physical memory in 4 KB pages (0xE0000000 up, above the 64 KB-page range), each region asked for above the last.
+
+--- a/src/sbrk.c
++++ b/src/sbrk.c
+@@ -10,6 +10,8 @@
+ 	HEAP_COMMIT_BYTES = 64 * 1024,
+ 	// MmQueryStatistics counts 4 KB pages (xenia:src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc:496).
+ 	PAGE_BYTES = 4096,
++	// forever360: the regions the heap goes on in once a 64 KB-page commit fails (fallback_sbrk)
++	FALLBACK_CHUNK = 1024 * 1024,
+ };
+ 
+ void *sbrk(ptrdiff_t increment);
+@@ -22,6 +24,19 @@
+ static uintptr_t heap_break;
+ static uintptr_t heap_committed;
+ 
++// forever360: the heap in 64 KB pages, where the title asks for it (xsdk_heap_large_pages, weak: unset, as before). The
++// Xenon's TLB holds 16 times the memory in them: a random access over 8 MB took ~190 ns in 64 KB pages against ~300 in
++// 4 KB ones, a store ~30 against ~130 (forever360 hw40's bench). A 64 KB-page commit can fail later where 4 KB pages
++// would not (free memory in pieces smaller than 64 KB), and newlib's malloc takes new sbrk memory only above what it
++// has: so from then on the heap goes on in physical memory in 4 KB pages, whose addresses (0xE0000000 up) are above
++// the 64 KB-page range, each region asked for above the last (fallback_sbrk).
++extern const uint32_t xsdk_heap_large_pages __attribute__((weak));
++static uint32_t heap_large;   // MEM_LARGE_PAGES when the reservation is in 64 KB pages
++static int heap_fallback;
++static uintptr_t fb_base, fb_end, fb_break;
++static uint32_t fb_phys_next;
++static int large_wanted(void) { return &xsdk_heap_large_pages && xsdk_heap_large_pages; }
++
+ // The heap may grow into all the memory the title has free at its first growth (docs/HARDWARE.md).
+ static NTSTATUS free_bytes(uint32_t *size_bytes)
+ {
+@@ -49,6 +64,22 @@
+ 	if (&xsdk_heap_reserve_limit && size_bytes > xsdk_heap_reserve_limit)
+ 		size_bytes = xsdk_heap_reserve_limit;
+ 	void *base = NULL;
++	if (large_wanted()) {   // forever360
++		uint32_t large_bytes = (size_bytes + HEAP_COMMIT_BYTES - 1) & ~(uint32_t)(HEAP_COMMIT_BYTES - 1);
++		status = NtAllocateVirtualMemory(&base, &large_bytes, MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE, 0);
++		if (NT_SUCCESS(status) && base) {
++			xsdk_log_write("sbrk: the heap may grow to %u MB from 0x%08X in 64 KB pages", (unsigned)(large_bytes >> 20),
++				(unsigned)(uintptr_t)base);
++			heap_large = MEM_LARGE_PAGES;
++			heap_base = (uintptr_t)base;
++			heap_end = heap_base + large_bytes;
++			heap_break = heap_base;
++			heap_committed = heap_base;
++			return status;
++		}
++		xsdk_log_write("sbrk: a reservation in 64 KB pages failed (0x%08X): 4 KB pages", (unsigned)status);
++		base = NULL;
++	}
+ 	status = NtAllocateVirtualMemory(&base, &size_bytes, MEM_RESERVE, PAGE_READWRITE, 0);
+ 	if (!NT_SUCCESS(status)) {
+ 		xsdk_log_write("sbrk: NtAllocateVirtualMemory(reserve %u MB) failed: 0x%08X", (unsigned)(size_bytes >> 20),
+@@ -68,7 +99,7 @@
+ {
+ 	void *base = (void *)heap_committed;
+ 	uint32_t size_bytes = (end - heap_committed + HEAP_COMMIT_BYTES - 1) & ~(uint32_t)(HEAP_COMMIT_BYTES - 1);
+-	NTSTATUS status = NtAllocateVirtualMemory(&base, &size_bytes, MEM_COMMIT, PAGE_READWRITE, 0);
++	NTSTATUS status = NtAllocateVirtualMemory(&base, &size_bytes, MEM_COMMIT | heap_large, PAGE_READWRITE, 0);
+ 	if (!NT_SUCCESS(status)) {
+ 		xsdk_log_write("sbrk: NtAllocateVirtualMemory(commit) failed: 0x%08X", (unsigned)status);
+ 		return status;
+@@ -77,12 +108,58 @@
+ 	return status;
+ }
+ 
++// forever360: the heap past a failed 64 KB-page commit: regions of physical memory in 4 KB pages, each above the last
++// (newlib's malloc takes sbrk memory at a new place only above the old: "foreign sbrk"). Shrinking stays within the
++// current region; its memory is never given back.
++static void *fallback_sbrk(ptrdiff_t increment)
++{
++	if (increment <= 0) {
++		if (!fb_base) {
++			if (increment == 0) return (void *)heap_break;
++			errno = EINVAL;
++			return (void *)-1;
++		}
++		if (0 - (uintptr_t)increment > fb_break - fb_base) {
++			errno = EINVAL;
++			return (void *)-1;
++		}
++		void *old = (void *)fb_break;
++		fb_break += increment;
++		return old;
++	}
++	if (fb_base && (uintptr_t)increment <= fb_end - fb_break) {
++		void *old = (void *)fb_break;
++		fb_break += increment;
++		return old;
++	}
++	const uint32_t bytes = ((uint32_t)increment + FALLBACK_CHUNK - 1) & ~(uint32_t)(FALLBACK_CHUNK - 1);
++	void *p = MmAllocatePhysicalMemoryEx(0, bytes, PAGE_READWRITE, fb_phys_next, UINT32_MAX, PAGE_BYTES);
++	const uintptr_t above = fb_base ? fb_end : heap_end;
++	if (p && (uintptr_t)p < above) {   // not above the heap so far: malloc couldn't take it
++		MmFreePhysicalMemory(0, p);
++		p = NULL;
++	}
++	if (!p) {
++		xsdk_log_write("sbrk: no physical memory for %u KB above 0x%08X", (unsigned)(bytes >> 10), (unsigned)fb_phys_next);
++		errno = ENOMEM;
++		return (void *)-1;
++	}
++	fb_phys_next = MmGetPhysicalAddress(p) + bytes;
++	fb_base = (uintptr_t)p;
++	fb_end = fb_base + bytes;
++	fb_break = fb_base + (uintptr_t)increment;
++	xsdk_log_write("sbrk: the heap goes on at 0x%08X (%u KB, physical memory in 4 KB pages)", (unsigned)fb_base,
++		(unsigned)(bytes >> 10));
++	return p;
++}
++
+ void *sbrk(ptrdiff_t increment)
+ {
+ 	if (!heap_base && !NT_SUCCESS(reserve_heap())) {
+ 		errno = ENOMEM;
+ 		return (void *)-1;
+ 	}
++	if (heap_fallback) return fallback_sbrk(increment);   // forever360
+ 	if (increment < 0 && 0 - (uintptr_t)increment > heap_break - heap_base) {
+ 		errno = EINVAL;
+ 		return (void *)-1;
+@@ -93,6 +170,10 @@
+ 	}
+ 	uintptr_t new_break = heap_break + increment;
+ 	if (new_break > heap_committed && !NT_SUCCESS(commit_heap(new_break))) {
++		if (heap_large && increment > 0) {   // forever360: no more 64 KB pages to be had
++			heap_fallback = 1;
++			return fallback_sbrk(increment);
++		}
+ 		errno = ENOMEM;
+ 		return (void *)-1;
+ 	}
+@@ -118,6 +199,13 @@
+ {
+ 	void *base = NULL;
+ 	uint32_t bytes = size_bytes;
++	if (large_wanted()) {   // forever360: in 64 KB pages when there are any; else as before
++		uint32_t large_bytes = (bytes + HEAP_COMMIT_BYTES - 1) & ~(uint32_t)(HEAP_COMMIT_BYTES - 1);
++		if (NT_SUCCESS(NtAllocateVirtualMemory(&base, &large_bytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
++				PAGE_READWRITE, 0)) && base)
++			return base;
++		base = NULL;
++	}
+ 	// Committed pages come zeroed, which calloc counts on (xenia:src/xenia/kernel/xboxkrnl/xboxkrnl_memory.cc:165-176).
+ 	const NTSTATUS status = NtAllocateVirtualMemory(&base, &bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0);
+ 	if (!NT_SUCCESS(status)) {

@@ -1,0 +1,105 @@
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index 5148b384..50b2b16c 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -17,6 +17,7 @@
+  * Compiled as C++ (matches the lifted output). Game-agnostic.
+  */
+ #define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
++#include <atomic>   /* forever360: F360_HLE_RING */
+ #include <chrono>
+ #include "ppu_recomp.h"   /* ppu_context */
+ #include "ps3emu/nid.h"   /* ps3_nid_table, ps3_nid_entry */
+@@ -267,7 +268,11 @@ static void hle_top_note(uint32_t nid, const char* name, const ppu_context* ctx,
+     if (now - ht_t0 < (unsigned long long)window_s * 1000000ull) return;
+     ht_t0 = now;
+     fprintf(stderr, "--- HLE calls (last %lds) ---\n", window_s);
+-    for (int k = 0; k < 10; k++) {
++    /* forever360: PS3_HLE_TOP_N=<n> lists more than the 10 busiest, so an import called a few times a window (a
++     * state machine's one check) shows next to the polling loops. */
++    static int top_n = -1;
++    if (top_n < 0) { const char* e = getenv("PS3_HLE_TOP_N"); top_n = e ? atoi(e) : 10; if (top_n <= 0) top_n = 10; }
++    for (int k = 0; k < top_n; k++) {
+         int best = -1;
+         for (int j = 0; j < ht_used; j++)
+             if (ht_n[j] && (best < 0 || ht_n[j] > ht_n[best])) best = j;
+@@ -279,10 +284,49 @@ static void hle_top_note(uint32_t nid, const char* name, const ppu_context* ctx,
+     for (int j = 0; j < ht_used; j++) ht_n[j] = 0;
+ }
+ extern "C" uint32_t ppu_prof_resolve_host(void* ra);
++
++/* forever360: F360_HLE_RING=1 keeps the last 256 HLE calls of the whole process (thread, NID, caller, r3-r5);
++ * f360_hle_ring_dump() prints them, oldest first (pc/main.cpp calls it with its F360_STACKS_AT dumps). */
++struct f360_hle_rec { uint32_t tid, nid, lr, r3, r4, r5; };
++static f360_hle_rec s_f360_ring[256];
++static std::atomic<uint32_t> s_f360_ring_pos{0};
++static int s_f360_ring_on = -1;
++extern "C" void f360_hle_ring_dump(void)
++{
++    const uint32_t end = s_f360_ring_pos.load();
++    const uint32_t begin = end > 256 ? end - 256 : 0;
++    for (uint32_t i = begin; i < end; i++) {
++        const f360_hle_rec& r = s_f360_ring[i & 255];
++        const ps3_nid_entry* e = ps3_nid_table_find(&g_hle_nids, r.nid);
++        fprintf(stderr, "[hlering] #%u tid=%u %s lr=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X\n", i, r.tid,
++                e && e->name ? e->name : "?", r.lr, r.r3, r.r4, r.r5);
++    }
++}
++
+ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+ {
+-    if (const hle_fast_fn f = hle_fast(nid))
++    /* F360_HLE_RING=1 records; F360_HLE_RING_TID=<n> keeps only guest thread n. */
++    static int s_f360_ring_tid = -1;
++    if (s_f360_ring_on < 0) {
++        s_f360_ring_on = getenv("F360_HLE_RING") ? 1 : 0;
++        const char* t = getenv("F360_HLE_RING_TID");
++        s_f360_ring_tid = t ? atoi(t) : -1;
++    }
++    if (s_f360_ring_on && (s_f360_ring_tid < 0 || (int)ctx->thread_id == s_f360_ring_tid)) {
++        f360_hle_rec& r = s_f360_ring[s_f360_ring_pos.fetch_add(1) & 255];
++        r = { (uint32_t)ctx->thread_id, nid, (uint32_t)ctx->lr, (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4],
++              (uint32_t)ctx->gpr[5] };
++    }
++    if (const hle_fast_fn f = hle_fast(nid)) {
++        /* forever360: the import stub's `std r2,0x28(r1)` on the fast path too. The caller reloads its TOC from
++         * that slot after the call; without the store, an uncontended sys_lwmutex_lock/unlock left it holding
++         * whatever the frame had (0 in a fresh frame), and Katamari Forever's malloc continued with r2 = 0.
++         * FLOW_NOSPILL skips it, as it does the store further down. */
++        static int no_spill = -1;
++        if (no_spill < 0) no_spill = getenv("FLOW_NOSPILL") ? 1 : 0;
++        if (!no_spill) vm_write64(ctx->gpr[1] + 0x28, ctx->gpr[2]);
+         if (f(ctx)) return;
++    }
+ 
+     /* HLE_BT_EVERY=<n>: dump the calling thread's guest stack every nth HLE
+      * call it makes. WAITBT_EVERY only samples threads that are blocking on an
+@@ -835,9 +879,28 @@ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+                     (uint32_t)ctx->gpr[6],(uint32_t)ctx->gpr[7],(uint32_t)ctx->gpr[8]);
+     }
+     hle_generic fn = (hle_generic)e->handler;
++    const uint64_t a3 = ctx->gpr[3], a4 = ctx->gpr[4], a5 = ctx->gpr[5], a6 = ctx->gpr[6];   /* PS3_HLE_ERRTRACE */
+     uint64_t r = fn(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6],
+                     ctx->gpr[7], ctx->gpr[8], ctx->gpr[9], ctx->gpr[10]);
+     ctx->gpr[3] = r;   /* PPC return value */
++    /* forever360: PS3_HLE_ERRTRACE=<n> logs the first n calls of each import that returned a negative s32 (an error
++     * code), with the calling thread and the guest LR. An error a real PS3 wouldn't give can end a title's own
++     * work on a big-endian host while a PC run carries on: there the s32 comes back zero-extended in the 64-bit
++     * register, and a guest compare on the whole register reads it as positive (hw10: the sound streams restarted
++     * constantly on the console and qemu, never on the PC). */
++    { static long s_et = -1;
++      if (s_et < 0) { const char* ev = getenv("PS3_HLE_ERRTRACE"); s_et = ev ? atol(ev) : 0; }
++      if (s_et > 0 && (int32_t)(uint32_t)r < 0) {
++          enum { ET_SLOTS = 256 };
++          static uint32_t et_nid[ET_SLOTS], et_n[ET_SLOTS];
++          uint32_t i = (nid * 2654435761u) % ET_SLOTS;
++          while (et_nid[i] && et_nid[i] != nid) i = (i + 1u) % ET_SLOTS;
++          et_nid[i] = nid;
++          if (et_n[i]++ < (uint32_t)s_et)
++              fprintf(stderr, "[hle-err] %s -> 0x%08X (tid %llu, lr 0x%08X, r3..r6 in %08X %08X %08X %08X)\n", e->name,
++                      (uint32_t)r, (unsigned long long)ctx->thread_id, (uint32_t)ctx->lr, (uint32_t)a3, (uint32_t)a4,
++                      (uint32_t)a5, (uint32_t)a6);
++      } }
+     /* PS3_HLE_PTRCHECK: the guest stores HLE return values as guest pointers, so
+      * an HLE returning a value outside guest RAM (>= 0x10000000) that is not a
+      * CELL_ERROR code (0x8001xxxx / 0x8002xxxx) is leaking a truncated HOST

@@ -1,0 +1,51 @@
+diff --git a/src/render_pass.c b/src/render_pass.c
+index f05dfe3..7c9164b 100644
+--- a/src/render_pass.c
++++ b/src/render_pass.c
+@@ -19,6 +19,15 @@
+ #define V4X_FORCE_BANDS 0
+ #endif
+ 
++// forever360: the bands an app asks for while it creates a framebuffer (0: as the build says), as V4X_FORCE_BANDS asks
++// for every pass, so a title can measure banding on the passes it picks beside untouched ones.
++extern uint32_t v4x_force_bands_now;
++uint32_t v4x_force_bands_now;
++static uint32_t force_bands(void)
++{
++	return V4X_FORCE_BANDS ? (uint32_t)V4X_FORCE_BANDS : v4x_force_bands_now;
++}
++
+ // The subpasses an attachment is first and last used in, so the ones between keep it.
+ typedef struct {
+ 	uint32_t first;
+@@ -291,13 +300,14 @@ static VkResult tile_targets(const RenderPass *pass, Framebuffer *images)
+ 		.depth_top = pass->has_depth };
+ 	for (uint32_t i = 0; i < pass->color_count; i++)
+ 		tiling->targets[i].format = pass->targets[i];
+-#if V4X_FORCE_BANDS
+-	const uint32_t forced = (images->height + V4X_FORCE_BANDS - 1) / V4X_FORCE_BANDS;
+-	tiling->band_rows = (forced + XSDK_TILE_ROWS - 1) / XSDK_TILE_ROWS * XSDK_TILE_ROWS;
+-	// A pass that needs more bands takes as few as fit.
+-	if (!xsdk_gpu_tiling_bands(tiling))
+-		tiling->band_rows = 0;
+-#endif
++	const uint32_t want = force_bands();
++	if (want) {
++		const uint32_t forced = (images->height + want - 1) / want;
++		tiling->band_rows = (forced + XSDK_TILE_ROWS - 1) / XSDK_TILE_ROWS * XSDK_TILE_ROWS;
++		// A pass that needs more bands takes as few as fit.
++		if (!xsdk_gpu_tiling_bands(tiling))
++			tiling->band_rows = 0;
++	}
+ 	if (!xsdk_gpu_tiling_bands(tiling))
+ 		tiling->depth_whole = tiling->depth_top = false;
+ 	if (!xsdk_gpu_tiling_bands(tiling)) {
+@@ -326,7 +336,7 @@ static VkResult place_targets(const RenderPass *pass, Framebuffer *images)
+ 	images->color_tiles = tile;
+ 	const uint32_t depth_tiles =
+ 		pass->has_depth ? xsdk_gpu_target_sample_tiles(images->width, images->height, pass->samples) : 0;
+-	const bool forced = V4X_FORCE_BANDS && pass->has_depth && images->height > XSDK_TILE_ROWS;
++	const bool forced = force_bands() && pass->has_depth && images->height > XSDK_TILE_ROWS;
+ 	return tile + depth_tiles <= XSDK_EDRAM_TILES && !forced ? VK_SUCCESS : tile_targets(pass, images);
+ }
+ 

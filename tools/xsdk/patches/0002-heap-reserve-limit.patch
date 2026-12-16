@@ -1,0 +1,21 @@
+--- a/src/sbrk.c
++++ b/src/sbrk.c
+@@ -36,12 +36,18 @@
+ 	return status;
+ }
+
++// forever360: a title that reserves address space of its own before the heap (xsdk_title_preheap) caps the heap's
++// reservation here, so the two fit the title's 767 MB of address space. Weak: unset, the heap takes all free memory.
++extern const uint32_t xsdk_heap_reserve_limit __attribute__((weak));
++
+ static NTSTATUS reserve_heap(void)
+ {
+ 	uint32_t size_bytes;
+ 	NTSTATUS status = free_bytes(&size_bytes);
+ 	if (!NT_SUCCESS(status))
+ 		return status;
++	if (&xsdk_heap_reserve_limit && size_bytes > xsdk_heap_reserve_limit)
++		size_bytes = xsdk_heap_reserve_limit;
+ 	void *base = NULL;
+ 	status = NtAllocateVirtualMemory(&base, &size_bytes, MEM_RESERVE, PAGE_READWRITE, 0);
+ 	if (!NT_SUCCESS(status)) {
