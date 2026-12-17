@@ -30,6 +30,9 @@ static u32 c_surface_view(void* u, u32 s, u32 remap, u32 rf) { (void)u; (void)s;
 static u32 c_dt_create(void* u, u32 w, u32 h) { (void)u; (void)w; (void)h; return nh(); }
 static u32 c_dsnap(void* u, u32 d, u32 w, u32 h) { (void)u; (void)d; (void)w; (void)h; return nh(); }
 static u32 c_csnap(void* u, u32 s) { (void)u; (void)s; return nh(); }
+/* As the console's backend: a depth target taken as colour on the GPU (a texture read of a zeta, the depth copies
+ * J360_GPU_COPIES keeps on the GPU), so a capture takes the console's paths. */
+static u32 c_dcolor(void* u, u32 d, u32 w, u32 h, u32 f) { (void)u; (void)d; (void)w; (void)h; (void)f; return nh(); }
 static u32 c_pipe_create(void* u, const char* vs, const char* ps, const rsx_be_render_state* rs,
                          const rsx_vertex_layout_plan* lay, u32 stride, rsx_be_format rt, u32 rtn)
 { (void)u; (void)vs; (void)ps; (void)rs; (void)lay; (void)stride; (void)rt; (void)rtn; return nh(); }
@@ -58,7 +61,7 @@ static const rsx_draw_backend s_capture_be = {
     .texture_create = c_tex_create, .texture_upload = c_tex_upload, .texture_release = c_release,
     .color_target_create = c_ct_create, .color_target_release = c_release, .surface_view = c_surface_view,
     .depth_target_create = c_dt_create, .depth_target_release = c_release, .depth_snapshot = c_dsnap,
-    .color_snapshot = c_csnap, .pipeline_create = c_pipe_create, .pipeline_release = c_release,
+    .color_snapshot = c_csnap, .depth_as_color = c_dcolor, .pipeline_create = c_pipe_create, .pipeline_release = c_release,
     .bind_targets = c_bind_targets, .bind_pipeline = c_bind_pipe, .bind_vs_constants = c_consts,
     .bind_ps_constants = c_consts, .bind_textures = c_textures, .bind_vertex_textures = c_textures,
     .set_viewport = c_viewport, .set_scissor = c_scissor, .set_stencil_ref = c_stencil, .set_depth_bounds = c_dbounds,

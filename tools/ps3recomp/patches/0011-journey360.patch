@@ -1,3 +1,45 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 6fd87706..2586e186 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -937,12 +937,17 @@ s32 cellPadInit(u32 max_connect)
+ 
+     /* Do an initial poll to detect connected controllers */
+     pad_poll_backend();
+-    /* What is there at start is the baseline; only later changes are
+-     * flagged CELL_PAD_STATUS_ASSIGN_CHANGES. */
+-    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+-        s_port_reported[i] = s_host_state[i].connected || i == 0;
+-        s_port_changed[i] = 0;
+-    }
++    /* journey360: a pad there at start reads CONNECTED | CELL_PAD_STATUS_ASSIGN_CHANGES once (the first info call
++     * takes the flag), as libpad reports the pads it assigns to a title (RPCS3 the same: its ports come up
++     * connected with the flag). Journey's pad layer sets a pad up (its type, port setting) only on that flag and
++     * ignored every button without it. PAD_INIT_UNFLAGGED=1: the old rule, what is there at start is a baseline
++     * and only later changes are flagged. */
++    { static int unflagged = -1;
++      if (unflagged < 0) { const char* e = getenv("PAD_INIT_UNFLAGGED"); unflagged = e && atoi(e) > 0; }
++      for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
++          s_port_reported[i] = s_host_state[i].connected || i == 0;
++          s_port_changed[i] = unflagged ? 0 : s_port_reported[i];
++      } }
+ 
+     return CELL_OK;
+ }
+diff --git a/libs/input/tests/test_pad_hotplug.c b/libs/input/tests/test_pad_hotplug.c
+index 6903c4cd..4e9543e9 100644
+--- a/libs/input/tests/test_pad_hotplug.c
++++ b/libs/input/tests/test_pad_hotplug.c
+@@ -156,7 +156,8 @@ int main(void)
+     FakePad* a = fake_new(1, 0xA5);
+     assert(cellPadInit(4) == CELL_OK);
+     assert(a->opens == 1 && s_sdl_controllers[0] == (SDL_GameController*)a);
+-    assert(info_status(0) == CELL_PAD_STATUS_CONNECTED);   /* what is there at start: no change flag */
++    assert(info_status(0) == (CELL_PAD_STATUS_CONNECTED | CELL_PAD_STATUS_ASSIGN_CHANGES));  /* assigned at start, */
++    assert(info_status(0) == CELL_PAD_STATUS_CONNECTED);   /* flagged once */
+     a->buttons = 1u << SDL_CONTROLLER_BUTTON_A;
+     assert(data_digital2(0) & CROSS_BIT);
+     a->buttons = 0;
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
 index 846f0a71..d755fc72 100644
 --- a/libs/spurs/cellSpurs.c
@@ -510,10 +552,10 @@ index 5944a4a7..e0ffb0d6 100644
  {
      const u32 cap = s_vs_src_bytes < sizeof s_vs_tmp ? A16(s_vs_src_bytes) : (u32)sizeof s_vs_tmp;
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index d2c8e021..156f21ac 100644
+index d2c8e021..d8b10d09 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
-@@ -1908,12 +1908,14 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
+@@ -1908,16 +1908,25 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
      }
  }
  
@@ -526,9 +568,21 @@ index d2c8e021..156f21ac 100644
      const u32 slot = eng_surface_at(location, offset, pitch, &xb, &y);
 +    if (slot == ENG_INVALID && eng_guest_read_zeta(location, offset, pitch, w, h)) return;
      if (slot == ENG_INVALID) {
-         if (eng_coherence_log())
+-        if (eng_coherence_log())
++        if (eng_coherence_log()) {
              fprintf(stderr, "[rsx engine] guest_read %u:0x%08X %ux%u: no surface\n",
-@@ -2946,6 +2948,206 @@ static int eng_zdepth_to_guest(u32 slot)
+                     location, offset, w, h);
++            for (u32 i = 0; i < g.n_surfaces; i++) {   /* the targets near it (journey360) */
++                const eng_surface* q = &g.surfaces[i];
++                if (q->handle)
++                    fprintf(stderr, "  surface %u: 0x%08X pitch %u %ux%u fmt 0x%X handle %u\n", i, q->offset,
++                            q->pitch, q->w, q->h, (unsigned)q->fmt, q->handle);
++            }
++        }
+         return;
+     }
+     const eng_surface* s = &g.surfaces[slot];
+@@ -2946,6 +2955,234 @@ static int eng_zdepth_to_guest(u32 slot)
      return 1;
  }
  
@@ -641,6 +695,33 @@ index d2c8e021..156f21ac 100644
 +    return s_gcopy_on;
 +}
 +
++/* journey360: the depth copy's main memory, which the copy kept on the GPU leaves alone, holds the far plane. Edge
++ * Post (SPU image 117) builds the motion-blur vectors (0x09570000, 640x360 Y16_X16_FLOAT) from this half-size depth;
++ * with main memory's zeros, depth 0 is the near plane and every vector of a moving camera came out infinite: the blur
++ * pass smeared the frame from edge to edge (the intro after "New Journey", round 7). Far-plane words (0xFFFFFF00:
++ * depth 1, stencil 0) keep the vectors finite: a camera's turn blurs as on the PS3; the part of a move's blur that
++ * depends on depth is left out. Written when the copy is first kept and again if anything wrote over it (two corner
++ * words). J360_DEPTH_COPY_FAR=0: main memory left alone. */
++static void eng_gpu_copy_far_fill(u32 off, u32 pitch, u32 w, u32 h, int fresh)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("J360_DEPTH_COPY_FAR"); on = !(e && *e == '0'); }
++    if (!on || !w || !h || pitch < w * 4u) return;
++    u8* p = (u8*)(uintptr_t)eng_guest_ptr_raw(RSX_LOCATION_MAIN, off, (h - 1u) * pitch + w * 4u);
++    if (!p) return;
++    static const u8 far_word[4] = { 0xFF, 0xFF, 0xFF, 0x00 };
++    if (!fresh && !memcmp(p, far_word, 4) && !memcmp(p + (size_t)(h - 1u) * pitch + (w - 1u) * 4u, far_word, 4))
++        return;
++    for (u32 y = 0; y < h; y++) {
++        u8* row = p + (size_t)y * pitch;
++        for (u32 x = 0; x < w; x++) memcpy(row + (size_t)x * 4u, far_word, 4);
++    }
++    static u32 logs;
++    if (PS3_LOG_FIRST(logs, 8))
++        fprintf(stderr, "[rsx engine] depth copy's main memory 0x%08X %ux%u: the far plane (%s)\n", off, w, h,
++                fresh ? "first copy" : "written over");
++}
++
 +int rsx_draw_engine_gpu_copy(u32 src_location, u32 src_offset, u32 src_pitch, u32 sw, u32 sh,
 +                             u32 dst_location, u32 dst_offset, u32 dst_pitch, u32 dw, u32 dh)
 +{
@@ -674,6 +755,7 @@ index d2c8e021..156f21ac 100644
 +    r->zeta = zeta; r->slot = slot; r->frame = g.frames;
 +    r->src_location = zeta ? g.zdepths[slot].location : g.surfaces[slot].location;
 +    r->src_offset = zeta ? g.zdepths[slot].offset : g.surfaces[slot].offset;
++    if (zeta) eng_gpu_copy_far_fill(dst_offset, dst_pitch, dw, dh, fresh);
 +    static u32 logs;
 +    if (fresh && PS3_LOG_FIRST(logs, 16))
 +        fprintf(stderr, "[rsx engine] kept on the GPU: %s 0x%08X (%ux%u from %u:0x%08X) -> main 0x%08X %ux%u pitch %u\n",
@@ -735,7 +817,7 @@ index d2c8e021..156f21ac 100644
  /* A depth write or clear through the current zeta, recorded with what the
   * guest-memory copy needs to lay it out. */
  static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
-@@ -5822,7 +6024,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -5822,7 +6059,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
              const unsigned long long ta0 = eng_tk();
              const eng_unit_again* a = ua_find(u, ureg, usz1);
              u32 hnd = 0;
@@ -746,7 +828,7 @@ index d2c8e021..156f21ac 100644
                  hnd = eng_texture_slot(a->location, a->offset, a->format, a->w, a->h, a->levels, a->pitch, (int)a->cube,
                                         a->remap, a->depth);
              s_tk_ua += eng_tk() - ta0;
-@@ -5865,6 +6069,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -5865,6 +6104,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
          const int compressed = base_fmt == RSX_TEX_FMT_DXT1 ||
                                 base_fmt == RSX_TEX_FMT_DXT23 ||
                                 base_fmt == RSX_TEX_FMT_DXT45;
@@ -757,7 +839,28 @@ index d2c8e021..156f21ac 100644
          for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
              if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
                  g.surfaces[i].offset != t.offset)
-@@ -7342,6 +7550,24 @@ static void eng_present(u32 buffer_id)
+@@ -6095,6 +6338,11 @@ static int pd_capturing(void)
+     if (s_pd.state == 1 && s_pd.after_s &&
+         difftime(time(NULL), s_pd.start) >= (double)s_pd.after_s && pd_open_index())
+         fprintf(s_pd.index, "from a draw of frame %u, %u s in\n", g.frames, s_pd.after_s);
++    /* journey360: RSX_ENGINE_PASS_DUMP_FRAME=<n>: from frame n instead (a replay runs at its own pace) */
++    {   static long at = -2;
++        if (at == -2) { const char* f = getenv("RSX_ENGINE_PASS_DUMP_FRAME"); at = f ? atol(f) : -1; }
++        if (s_pd.state == 1 && at >= 0 && g.frames >= (u32)at && pd_open_index())
++            fprintf(s_pd.index, "from a draw of frame %u\n", g.frames); }
+     return s_pd.state == 2;
+ }
+ 
+@@ -6453,7 +6701,7 @@ static void pd_present(u32 presented)
+ {
+     st_present();   /* forever360 (hw32) */
+     if (s_pd.state == 0) pd_capturing();
+-    if (s_pd.state == 1 && !s_pd.after_s && g.guest_draws >= s_pd.min_draws) {
++    if (s_pd.state == 1 && !s_pd.after_s && !getenv("RSX_ENGINE_PASS_DUMP_FRAME") && g.guest_draws >= s_pd.min_draws) {
+         if (pd_open_index())
+             fprintf(s_pd.index, "frame %u (after a frame of %u guest draws)\n",
+                     g.frames + 1, g.guest_draws);
+@@ -7342,6 +7590,24 @@ static void eng_present(u32 buffer_id)
                      eng_tex_idle_frames(), g.frames, low, free_mb == ~0u ? 0u : free_mb, g.n_textures, s_tex_aged,
                      s_tex_low, s_tex_emergency);
      }
@@ -1087,6 +1190,24 @@ index 2a8cdfea..d443a1da 100644
      const std::string tmp = path + suffix;
      FILE* f = fopen(tmp.c_str(), "wb");
      if (!f) return;
+diff --git a/libs/video/rsx_texture_layout.c b/libs/video/rsx_texture_layout.c
+index dc6ddd45..4e93fd99 100644
+--- a/libs/video/rsx_texture_layout.c
++++ b/libs/video/rsx_texture_layout.c
+@@ -412,8 +412,11 @@ void rsx_texture_component_remap(u32 control1, u32 rsx_fmt, u8 out[4])
+      * bit 16) is set (RPCS3 fragment_texture::decoded_remap, verified on
+      * hardware with Virtua Fighter 5 / Mass Effect 3). Through the plain
+      * ARGB table a .w read got the resource's empty alpha, 1.0, instead of
+-     * Y: inFAMOUS 2's water reads its 64x64 wave map through .yw that way. */
+-    if (base == 0x95u || base == 0x98u || base == 0x99u) {
++     * Y: inFAMOUS 2's water reads its 64x64 wave map through .yw that way.
++     * Y16_X16_FLOAT too (RPCS3 groups it with Y16_X16): Journey's motion blur
++     * reads its vectors through .xw, and with Y at 1.0 every pixel blurred a
++     * whole screen sideways (journey360 round 7). */
++    if (base == 0x95u || base == 0x98u || base == 0x99u || base == 0x9Fu) {
+         const int ovr = (control1 >> 16) & 0xFFFFu;
+         u32 lo = control1 & 0xFFu;
+         switch (lo) {
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
 index cbbac65c..607a8f42 100644
 --- a/libs/video/rsx_vulkan_backend.c

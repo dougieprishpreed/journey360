@@ -13,6 +13,7 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -303,10 +304,109 @@ static void hle_getfacet(ppu_context* c) { hle_logged(c, "locale::_Getfacet"); r
 static void hle_locinfo_ctor(ppu_context* c) { hle_logged(c, "_Locinfo::_Locinfo(const char*)"); }
 static void hle_facet_register(ppu_context* c) { hle_logged(c, "locale::facet::_Register"); }
 static void hle_ios_init(ppu_context* c) { hle_logged(c, "ios_base::_Init"); }
-static void hle_ios_clear(ppu_context* c) { hle_logged(c, "ios_base::clear"); }
+/* ios_base::clear(state, reraise): _Mystate (+8) = state & _Statmask; an exception the mask (_Except, +12) asks for
+ * is logged, not thrown. */
+static void hle_ios_clear(ppu_context* c)
+{
+    const uint32_t ios = (uint32_t)c->gpr[3], st = (uint32_t)c->gpr[4] & 0x17u;
+    vm_write32(ios + 8, st);
+    if (st & vm_read32(ios + 12)) hle_logged(c, "ios_base::clear: the exception mask asks for a throw (not thrown)");
+}
 static void hle_ios_dtor(ppu_context* c) { hle_logged(c, "ios_base::~ios_base"); }
 static void hle_xlen(ppu_context* c) { hle_logged(c, "_String_base::_Xlen (length_error)"); abort(); }
 static void hle_xran(ppu_context* c) { hle_logged(c, "_String_base::_Xran (out_of_range)"); abort(); }
+
+/* ---- the libraries' data: the modules' variable imports -------------------------------------------------------- */
+/* The firmware loader points each variable import at the library's object; rehost.c patches the references
+ * (rehost_scan.py lists them) with these. They sit in this image: guest memory is identity-mapped. */
+enum { C_BB = 0x80, C_CN = 0x40, C_DI = 0x20, C_LO = 0x10, C_PU = 0x08, C_SP = 0x04, C_UP = 0x02, C_XD = 0x01,
+       C_XB = 0x400 };
+static struct {
+    int16_t ctype[257], tolo[257], toup[257];   /* entry 0 is EOF; the exported pointers point at entry 1 */
+    uint32_t p_ctype, p_tolo, p_toup, p_ctype_ptr;
+    uint32_t fpz[4];                            /* std::_Fpz: a zero fpos_t */
+    uint32_t badoff;                            /* std::_BADOFF: streamoff -1 */
+    uint32_t id_cnt, ctype_id;                  /* std::locale::id::_Id_cnt, std::ctype<char>::id */
+    uint32_t loc, locimp[64];                   /* the streams' locale: its _Locimp, no facets */
+    uint32_t ostream_vt[16];                    /* basic_ostream<char>'s vtable: [0] the virtual base's offset */
+    uint32_t cout[16], cerr[16];
+    uint32_t unknown[64];                       /* any other variable: zeros */
+} s_lib __attribute__((aligned(64)));
+#define GA(p) ((uint32_t)(uintptr_t)(p))
+
+/* std::cout and std::cerr: a basic_ostream<char> (its vtable pointer, then the virtual base basic_ios at +4:
+ * ios_base's vtable, _Stdstr, _Mystate, _Except, _Fmtfl, _Prec, _Wide, _Arr, _Calls, _Ploc, then _Mystrbuf,
+ * _Tiestr, _Fillch; the offsets the modules' inlined inserters read). No stream buffer and badbit set: an insert
+ * fails before it reaches the buffer or the locale, so the modules' debug prints (the firmware sends them to the
+ * TTY, which a retail console doesn't show) go nowhere. */
+static void lib_stream(uint32_t* o, uint32_t flags, uint32_t tie)
+{
+    o[0] = GA(&s_lib.ostream_vt[3]);
+    o[1] = GA(&s_lib.ostream_vt[3]);
+    o[3] = 4;              /* badbit */
+    o[5] = flags;          /* skipws | dec (| unitbuf) */
+    o[6] = 6;              /* precision */
+    o[10] = GA(&s_lib.loc);
+    o[12] = tie;
+    o[13] = 0x20000000u;   /* fill ' ' */
+}
+
+static void lib_init(void)
+{
+    for (int ch = 0; ch < 256; ch++) {
+        int16_t k = 0;
+        if (ch < 32 || ch == 127) k = C_BB;
+        if (ch >= 9 && ch <= 13) k = C_CN | (ch == 9 ? C_XB : 0);
+        if (ch == ' ') k = C_SP;
+        if ((ch > 32 && ch < 48) || (ch > 57 && ch < 65) || (ch > 90 && ch < 97) || (ch > 122 && ch < 127)) k = C_PU;
+        if (ch >= '0' && ch <= '9') k = C_DI | C_XD;
+        if (ch >= 'A' && ch <= 'Z') k = C_UP | (ch <= 'F' ? C_XD : 0);
+        if (ch >= 'a' && ch <= 'z') k = C_LO | (ch <= 'f' ? C_XD : 0);
+        s_lib.ctype[ch + 1] = k;
+        s_lib.tolo[ch + 1] = (int16_t)(ch >= 'A' && ch <= 'Z' ? ch + 32 : ch);
+        s_lib.toup[ch + 1] = (int16_t)(ch >= 'a' && ch <= 'z' ? ch - 32 : ch);
+    }
+    s_lib.tolo[0] = s_lib.toup[0] = -1;
+    s_lib.p_ctype = s_lib.p_ctype_ptr = GA(&s_lib.ctype[1]);
+    s_lib.p_tolo = GA(&s_lib.tolo[1]);
+    s_lib.p_toup = GA(&s_lib.toup[1]);
+    s_lib.badoff = 0xFFFFFFFFu;
+    s_lib.loc = GA(s_lib.locimp);
+    s_lib.ostream_vt[0] = 4;
+    lib_stream(s_lib.cout, 0x201u, 0);
+    lib_stream(s_lib.cerr, 0x203u, GA(s_lib.cout));
+}
+
+uint32_t rh_import_var(uint32_t nid, const char* module)
+{
+    static int ready;
+    if (!ready) {
+        lib_init();
+        ready = 1;
+#if !defined(F360_XSDK)
+        /* 64-bit mode sign-extends a lis: the objects must sit below 2 GB (the console's 32-bit mode wraps) */
+        if ((uint64_t)(uintptr_t)&s_lib + sizeof s_lib > 0x80000000ull)
+            fprintf(stderr, "[j360] the library objects are above 2 GB (%p): the modules' references break\n",
+                    (void*)&s_lib);
+#endif
+    }
+    static const struct { uint32_t nid; const char* name; size_t off; } k[] = {
+        { 0xD97B0687u, "_Ctype", offsetof(__typeof__(s_lib), p_ctype) },
+        { 0x7BC88211u, "_Tolotab", offsetof(__typeof__(s_lib), p_tolo) },
+        { 0xB5D2F53Bu, "_Touptab", offsetof(__typeof__(s_lib), p_toup) },
+        { 0x67D1406Bu, "__ctype_ptr", offsetof(__typeof__(s_lib), p_ctype_ptr) },
+        { 0x75E9739Cu, "std::_Fpz", offsetof(__typeof__(s_lib), fpz) },
+        { 0xAF3F9196u, "std::_BADOFF", offsetof(__typeof__(s_lib), badoff) },
+        { 0xF5F3A19Au, "std::locale::id::_Id_cnt", offsetof(__typeof__(s_lib), id_cnt) },
+        { 0xF29D9F66u, "std::ctype<char>::id", offsetof(__typeof__(s_lib), ctype_id) },
+        { 0xFCF4C338u, "std::cout", offsetof(__typeof__(s_lib), cout) },
+        { 0x62D383A5u, "std::cerr", offsetof(__typeof__(s_lib), cerr) },
+    };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++)
+        if (k[i].nid == nid) return GA((const uint8_t*)&s_lib + k[i].off);
+    fprintf(stderr, "[j360] %s imports variable 0x%08X, unknown: it reads zeros\n", module, nid);
+    return GA(s_lib.unknown);
+}
 
 /* ---- imports ps3recomp lacks ------------------------------------------------------------------------------------ */
 /* cellRec (gameplay video recording): not available. */

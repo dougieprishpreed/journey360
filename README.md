@@ -7,9 +7,10 @@ RSX drawing through ps3recomp's Vulkan renderer on vulkan4xenon. It is built wit
 
 **Status: work in progress, a console test candidate.** On the test host (a big-endian PowerPC Linux build run
 under qemu, far slower than a console) the game boots, gets through its startup load and keeps drawing frames with
-all its SPU job chains, the cloth and post-processing included, with no stall in a 10-minute run. Its drawing,
-recorded there and replayed on a PC through the same renderer the console uses, shows the logos and the title
-screen. Whether it plays on a console is what the candidate build shows. See "Progress" below.
+all its SPU job chains, the cloth and post-processing included, with no stall in a 50-minute run. It takes START
+at the title and starts a New Journey: the intro's music and its fade from white into the glittering dunes. Its drawing, recorded there
+and replayed on a PC through the same renderer the console uses, shows the logos, the title and the intro. Whether
+it plays on a console is what the candidate build shows. See "Progress" below.
 
 No game data is in this repository. You need your own copy of Journey from the PlayStation Store: its `.pkg` and its
 license (`.rap`).
@@ -56,6 +57,11 @@ of the sound streams) are stored shortened, and the port finds them under those 
   than half the code the exact SPU float forms took. The two full-screen copies Journey makes every frame for its
   SPU anti-aliasing and its glow now stay on the GPU; read back on the 360 they would have cost about 0.7 s a
   frame. The frame is drawn without the SPU anti-aliasing (MLAA).
+- Round 7: past the title. The game's own pad setup now runs (the controller reports its assignment at start, as
+  on a PS3), the two game modules' links to the system's C and C++ libraries' data are made (the first button press
+  crashed without them), and the motion blur gets a depth and reads its vectors as the PS3 does (every moving shot
+  smeared sideways across the whole screen). The intro's shaders are built into `default.xex` too (79 programs).
+  **Run 360convert again**: its module files changed.
 - Next: console test results, then whatever they show.
 
 ## Credits

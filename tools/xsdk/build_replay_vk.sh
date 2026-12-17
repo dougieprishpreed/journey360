@@ -23,5 +23,5 @@ g++ $CXXFLAGS -c $V/rsx_shader_spirv.cpp -o "$O/obj/rsx_shader_spirv.o" &
 wait
 OBJS="$OBJS $O/obj/rsx_shader_spirv.o"
 g++ -o "$O/rsx_replay_vk" $OBJS -Wl,--start-group $G/lib/*.a -Wl,--end-group -ldl -lpthread -lm 2>&1 | \
-	grep -o "undefined reference to \`[^']*'" | sort | uniq -c | sort -rn | head -40
+	{ grep -o "undefined reference to \`[^']*'" || true; } | sort | uniq -c | sort -rn | head -40
 ls -la "$O/rsx_replay_vk" 2>/dev/null || true

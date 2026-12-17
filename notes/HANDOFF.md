@@ -4,6 +4,60 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
+## Round 7 (2026-12-17): past the title
+
+The title animated but ignored START. Three faults lay between it and the intro; each would have stopped the
+console the same way.
+
+- **No pad assignment** (deps/ps3recomp libs/input/cellPad.c, patch 0011). Journey's pad layer (EBOOT 0x2c3dc8,
+  per frame from 0x2c4f78) sets a pad up (type 0, cellPadSetPortSetting) only when cellPadGetInfo2 reports the port
+  CONNECTED | ASSIGN_CHANGES. ps3recomp took what was connected at cellPadInit as the baseline and never flagged it,
+  so the pad's type stayed -1 and every GetData was dropped (gdb, work/gdb_pad.cmd: 141 reads with data, type -1,
+  no mapped flags). Now a port connected at init reads CONNECTED | ASSIGN_CHANGES once, as libpad assigns a title its
+  pads (`PAD_INIT_UNFLAGGED=1`: the old rule). libs/input/tests/test_pad_hotplug.c updated; the five pad tests pass
+  (they need a `ps3_ms_now` stub to link, which predates this round).
+- **The modules' variable imports were never linked.** With input, START faulted at once: elfUAGold printed "Cancel
+  SFX" through std::cout, whose address was `lis r3,0; addic r3,r3,0x24`, the linker's placeholder (import index 9
+  times 4). lift_prx.py applies a module's own relocations only; the firmware loader also points each variable import
+  at the library's object. elfUAGold imports 10 (123 references), HotLoadUAGold 9 (125): sys_libc's _Ctype, _Tolotab,
+  _Touptab, __ctype_ptr and sys_libstdcxx's std::cout, std::cerr, std::_Fpz, std::_BADOFF, std::locale::id::_Id_cnt,
+  std::ctype<char>::id (names from their NIDs). tools/rehost_scan.py writes the references into the .prxb (now
+  J360PX02: 360convert must be run again; an older .prxb loads with a warning), console/rehost/rehost.c patches them
+  into the image before its guest and pool copies (types 1, 4, 5, 6, 57), and console/rehost/j360_hle.c holds the
+  objects: Dinkumware's C-locale class and case tables, cout and cerr as streams with badbit set and no buffer (an
+  insert fails before it reaches a buffer or the locale: the modules' debug prints, which the PS3 sends to its TTY,
+  go nowhere), _BADOFF -1, the rest zero. ios_base::clear now stores the state. An unknown variable is logged and
+  reads zeros.
+- **The intro smeared edge to edge**, two faults in one pass. After START the game streams
+  Graveyard-Intro-AmbientQuad.xvag and music 0m1.xvag and fades from white into the glittering dunes; every row of
+  those frames came out one colour (the title hid both faults: its camera barely moves). Pass dumps of the replay
+  (`RSX_ENGINE_PASS_DUMP_FRAME=<n>`, new: from a frame instead of a wall-clock delay) traced it to the motion-blur
+  pass (pipe 67): it blurs the half-size scene along vectors it reads through `.xw` from 0x09570000, 640x360
+  Y16_X16_FLOAT, which SPU image 117 (Edge Post) writes (`F360_WATCH_EA=C9570000:E1000`) from the half-size depth
+  Journey copies into main memory 0x0CF94F00.
+  1. Since round 6 that copy stays on the GPU (J360_GPU_COPIES), so main memory kept zeros: depth 0, the near plane,
+     made every vector of a moving camera +-inf (0x7C00/0xFC00 halves). Now the engine fills that main memory with
+     far-plane words (0xFFFFFF00) when the copy is first kept, and again if anything wrote over it
+     (`J360_DEPTH_COPY_FAR=0`: off). The vectors are finite (around 1e-6 in the intro's first second). A camera's
+     turn blurs as on the PS3; the part of a move's blur that depends on depth is left out (a real readback would
+     cost ~44 ms a frame on the console at round 6's rates).
+  2. rsx_texture_layout.c's crossbar presented Y16_X16 and HILO8 as R,G,R,G but not Y16_X16_FLOAT, which RPCS3
+     groups with them: `.w` read the host texture's empty alpha, 1.0, so every pixel blurred a whole screen
+     sideways whatever the vectors held. Y16_X16_FLOAT now takes the same crossbar (both renderer paths; vulkan4xenon
+     applies view swizzles in the fetch constant). Replay of run 114, frames 840-880: the fade from white into sunlit,
+     glittering sand below a dune ridge.
+- Shaders: the intro adds 6 programs; all 79 compile for the console (check_shaders.py, optimiser on) and the pack
+  and bundle now hold the 79 (work/shaders/console from a capture to flip 1224).
+- Test host runs: run 111 (pad and variable fixes): START at flip 770 opened MenuSpotlight.xvag, then the intro's
+  streams; 1224 flips in 3150 s with no fault. run 114 (with the far-plane fill, START at flip 740):
+  3000 s, 1073 flips, no fault or assertion. Its replay with the crossbar fix: the title (flip 735) is the dune with
+  its grave markers, the sun, the sky's streaks and "START  New Journey" (before the fix the title's motion-blur
+  pass had smeared it into soft horizontal bands, taken in round 6 for its blurred backdrop); the intro fades into
+  sparkling sand (960) and sweeps low over the dune surface with glints and soft shadows (1040). The staged build
+  (E:\Apps\journey360: default.xex SHA-256 2E215FF4..., the J360PX02 .prxb files) has all of this round.
+- Still for the console: frame rate and free memory (beat logs), the intro's end and walking (the test host draws a
+  frame in ~5 s: the intro alone is thousands of frames), and how the stick and the camera feel.
+
 ## Round 6 (2026-12-17): the console renderer checked off the console
 
 Journey has no PC build, so nothing had run its RSX stream through ps3recomp's renderer before the console would.

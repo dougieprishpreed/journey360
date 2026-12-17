@@ -235,12 +235,12 @@ uint32_t rh_tls_block(uint64_t thread_id)
     return base + 0x7000u;
 }
 
-/* A module's patch list and image (tools/rehost_scan.py, J360PX01). */
+/* A module's patch list and image (tools/rehost_scan.py, J360PX02; J360PX01 lacks the variable imports). */
 typedef struct {
     uint8_t* file;
     uint32_t base, size, code_va, code_size, toc, start_opd, stop_opd;
-    uint32_t n_stub, n_sc, n_opd, n_jt;
-    const uint8_t *stubs, *sc, *opd, *jt, *image;
+    uint32_t n_stub, n_sc, n_opd, n_jt, n_var;
+    const uint8_t *stubs, *sc, *opd, *jt, *vars, *image;
     uint32_t n13;
 } rh_prxb;
 
@@ -251,7 +251,11 @@ static int read_prxb(const char* path, rh_prxb* m)
     m->file = read_file(path, &n);
     if (!m->file) return -1;
     const uint8_t* q = m->file;
-    if (n < 40 || memcmp(q, "J360PX01", 8)) { fprintf(stderr, "[rehost] %s is not a .prxb\n", path); return -1; }
+    const int v2 = n >= 40 && !memcmp(q, "J360PX02", 8);
+    if (n < 40 || (!v2 && memcmp(q, "J360PX01", 8))) { fprintf(stderr, "[rehost] %s is not a .prxb\n", path); return -1; }
+    if (!v2)
+        fprintf(stderr, "[rehost] %s is from an older 360convert: no variable imports (std::cout, the ctype tables), "
+                        "the game faults where it uses them; run 360convert again\n", path);
     q += 8;
     m->base = be32(q); m->size = be32(q + 4); m->code_va = be32(q + 8); m->code_size = be32(q + 12);
     m->toc = be32(q + 16); m->start_opd = be32(q + 20); m->stop_opd = be32(q + 24); q += 28;
@@ -259,12 +263,48 @@ static int read_prxb(const char* path, rh_prxb* m)
     m->n_sc = be32(q); q += 4; m->sc = q; q += (size_t)m->n_sc * 4;
     m->n_opd = be32(q); q += 4; m->opd = q; q += (size_t)m->n_opd * 4;
     m->n_jt = be32(q); q += 4; m->jt = q; q += (size_t)m->n_jt * 4;
+    if (v2) {
+        m->n_var = be32(q); q += 4; m->vars = q;
+        for (uint32_t i = 0; i < m->n_var && (size_t)(q - m->file) + 8 <= n; i++) q += 8 + (size_t)be32(q + 4) * 12;
+    }
     m->image = q;
     if ((size_t)(q - m->file) + m->size != n || m->code_va < m->base || m->code_va + m->code_size > m->base + m->size) {
         fprintf(stderr, "[rehost] %s: sizes don't add up\n", path);
         return -1;
     }
     return 0;
+}
+
+/* A module's variable imports: each reference to a library object (std::cout, _Ctype, ...) gets its address, as
+ * the firmware's loader does (type 1 a word, 4 the low half, 6 the high half adjusted, 5 the high half, 57 a
+ * DS-form low half). The image is patched before its copies (guest memory, the pool) are made. */
+static unsigned patch_vars(rh_prxb* m, const char* name)
+{
+    uint8_t* img = (uint8_t*)(uintptr_t)m->image;
+    const uint8_t* q = m->vars;
+    unsigned done = 0;
+    for (uint32_t i = 0; i < m->n_var; i++) {
+        const uint32_t nid = be32(q), nref = be32(q + 4);
+        q += 8;
+        const uint32_t obj = rh_import_var(nid, name);
+        for (uint32_t k = 0; k < nref; k++, q += 12) {
+            const uint32_t type = be32(q), a = be32(q + 4), v = obj + be32(q + 8), o = a - m->base;
+            if (o > m->size - 4) { fprintf(stderr, "[rehost] %s: variable reference 0x%08X outside\n", name, a); continue; }
+            uint8_t* p = img + o;
+            uint16_t h;
+            switch (type) {
+            case 1: p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; done++; continue;
+            case 4: h = (uint16_t)v; break;
+            case 5: h = (uint16_t)(v >> 16); break;
+            case 6: h = (uint16_t)((v + 0x8000u) >> 16); break;
+            case 57: h = (uint16_t)((v & 0xFFFCu) | (((uint32_t)p[0] << 8 | p[1]) & 3u)); break;
+            default: fprintf(stderr, "[rehost] %s: variable reference type %u at 0x%08X\n", name, type, a); continue;
+            }
+            p[0] = (uint8_t)(h >> 8); p[1] = (uint8_t)h;
+            done++;
+        }
+    }
+    return done;
 }
 
 static uint32_t count_r13(const uint8_t* code, uint32_t va, uint32_t end)
@@ -420,13 +460,14 @@ int rh_load(const char* elf_path, const char* patch_path, rh_image* img)
             rh_prxb* m = &mods[nmod];
             if (read_prxb(dir, m)) return -1;
             if (m->base < img->window_lo) { fprintf(stderr, "[rehost] %s below the window\n", dir); return -1; }
+            const unsigned nv = patch_vars(m, k_modules[i]);
             memcpy((void*)(uintptr_t)m->base, m->image, m->size);
             rh_module* r = &g_rh_mod[nmod];
             r->name = k_modules[i]; r->base = m->base; r->size = m->size; r->code_va = m->code_va;
             r->code_size = m->code_size; r->toc = m->toc; r->start_opd = m->start_opd; r->stop_opd = m->stop_opd;
             fprintf(stderr, "[rehost] module %s: 0x%08X +0x%X, code 0x%08X +0x%X, toc 0x%08X, %u imports, %u sc, "
-                            "%u descriptors\n", r->name, m->base, m->size, m->code_va, m->code_size, m->toc,
-                    m->n_stub, m->n_sc, m->n_opd);
+                            "%u descriptors, %u variables (%u references)\n", r->name, m->base, m->size, m->code_va,
+                    m->code_size, m->toc, m->n_stub, m->n_sc, m->n_opd, m->n_var, nv);
             nmod++;
         } }
     g_rh_nmod = nmod;

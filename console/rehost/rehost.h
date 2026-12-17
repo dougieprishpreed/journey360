@@ -65,6 +65,7 @@ enum { RH_MAX_MODULES = 4 };
 extern rh_module g_rh_mod[RH_MAX_MODULES];
 extern unsigned g_rh_nmod;
 void j360_hle_register(void);   /* j360_hle.c: the PRX loader's imports, the modules' libc and the missing stubs */
+uint32_t rh_import_var(uint32_t nid, const char* module);   /* j360_hle.c: a firmware library object's address */
 
 /* Guest TLS (rehost.c, before rh_load): the game's r13 sites look up their thread's TLS pointer by stack. The main
  * thread's comes from sys_initialize_tls (rh_tls_set_main fills the whole table with it); a created thread gets its

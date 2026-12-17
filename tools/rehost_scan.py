@@ -19,7 +19,7 @@ The PRX modules are placed whole at fixed guest addresses (PRX_BASES) by the loa
 through descriptors made at load (their slots), their descriptors and jump tables as the EBOOT's.
 
 Writes <out>/rehost.json (readable), <out>/rehost.bin (the EBOOT's patch list, J360RH01) and <out>/<module>.prxb (a
-relocated module image and its patch list, J360PX01). Formats: console/rehost/rehost.c.
+relocated module image and its patch list, J360PX02). Formats: console/rehost/rehost.c.
 """
 import bisect, json, os, struct, sys
 
@@ -216,11 +216,41 @@ for name, base in PRX_BASES.items():
     # The code segment: the first LOAD segment (R+X), at base + its vaddr.
     pph = struct.unpack(">Q", pd[0x20:0x28])[0]
     pnum = struct.unpack(">H", pd[0x38:0x3A])[0]
-    loads = []
+    loads, floads = [], []
     for i in range(pnum):
         t, fl, off, va, pa, fs, ms, al = struct.unpack(">IIQQQQQQ", pd[pph + i * 56:pph + i * 56 + 56])
+        if i == 0:
+            modinfo = pa        # the first header's p_paddr: the module info's file offset
         if t == 1:
             loads.append((va, fs, ms, fl))
+            floads.append((va, fs, off))
+
+    def pfo(v):
+        return next((off + v - va for va, fs, off in floads if va <= v < va + fs), None)
+
+    # Variable imports (std::cout, _Ctype, ...): each names a list of references, (type, module address, addend),
+    # that the firmware loader points at the library's object; lift_prx.py applies only the module's own
+    # relocations, so these reach the console (rehost.c patches them, j360_hle.c holds the objects).
+    p_vars = []
+    imp_s, imp_e = struct.unpack(">II", pd[modinfo + 0x2C:modinfo + 0x34])
+    o, oe = pfo(imp_s), pfo(imp_e)
+    while o is not None and o < oe and pd[o]:
+        sz = pd[o]
+        nv = struct.unpack(">H", pd[o + 8:o + 10])[0]
+        if nv and sz >= 36:
+            vnids, vstubs = struct.unpack(">II", pd[o + 28:o + 36])
+            for k in range(nv):
+                vn = struct.unpack(">I", pd[pfo(vnids) + 4 * k:pfo(vnids) + 4 * k + 4])[0]
+                r = pfo(struct.unpack(">I", pd[pfo(vstubs) + 4 * k:pfo(vstubs) + 4 * k + 4])[0])
+                refs = []
+                while True:
+                    rt, ra, rd = struct.unpack(">III", pd[r:r + 12])
+                    if rt == 0:
+                        break
+                    refs.append((rt, base + ra, rd))
+                    r += 12
+                p_vars.append((vn, refs))
+        o += sz
     cseg = next(l for l in loads if l[3] & 1)
     p_code_va, p_code_size = base + cseg[0], cseg[1]
     toc = int(ex["toc"], 16)
@@ -242,7 +272,7 @@ for name, base in PRX_BASES.items():
     start_opd = int(syslib.get("0x%08X" % NID_MODULE_START, "0"), 16)
     stop_opd = int(syslib.get("0x%08X" % NID_MODULE_STOP, "0"), 16)
     with open(os.path.join(out_dir, name + ".prxb"), "wb") as f:
-        f.write(b"J360PX01")
+        f.write(b"J360PX02")
         f.write(struct.pack(">IIIIIII", base, len(img), p_code_va, p_code_size, toc, start_opd, stop_opd))
         f.write(struct.pack(">I", len(p_imports)))
         for s_, n_ in p_imports:
@@ -250,10 +280,17 @@ for name, base in PRX_BASES.items():
         for arr in (p_sc, p_opd, p_jt):
             f.write(struct.pack(">I", len(arr)))
             f.write(struct.pack(">%dI" % len(arr), *arr))
+        f.write(struct.pack(">I", len(p_vars)))
+        for vn, refs in p_vars:
+            f.write(struct.pack(">II", vn, len(refs)))
+            for r in refs:
+                f.write(struct.pack(">III", *r))
         f.write(img)
     report["prx"][name] = {"base": hex(base), "size": hex(len(img)), "code": [hex(p_code_va), hex(p_code_size)],
                            "toc": hex(toc), "module_start": hex(start_opd), "module_stop": hex(stop_opd),
-                           "imports": len(p_imports), "sc": len(p_sc), "opd": len(p_opd), "jt": len(p_jt)}
+                           "imports": len(p_imports), "sc": len(p_sc), "opd": len(p_opd), "jt": len(p_jt),
+                           "vars": {"0x%08X" % vn: len(refs) for vn, refs in p_vars}}
     print(f"{name}: 0x{base:08X} +0x{len(img):X}, code 0x{p_code_va:08X} +0x{p_code_size:X}, toc 0x{toc:08X}, "
-          f"start 0x{start_opd:08X}; {len(p_imports)} imports, sc {len(p_sc)}, opd {len(p_opd)}, jt {len(p_jt)}")
+          f"start 0x{start_opd:08X}; {len(p_imports)} imports, {len(p_vars)} variables "
+          f"({sum(len(r) for _, r in p_vars)} references), sc {len(p_sc)}, opd {len(p_opd)}, jt {len(p_jt)}")
 json.dump(report, open(os.path.join(out_dir, "rehost.json"), "w"), indent=1)

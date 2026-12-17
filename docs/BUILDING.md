@@ -48,12 +48,15 @@ into `default.xex` as a shader pack and a Xenos bundle; programs the capture did
 console. The pack and bundle are made from the game, so they stay in `work\shaders\console` (never in the repository).
 
     wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_console.sh linux64
-    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/run_rehost.sh cap1 1200 RSX_REPLAY_CAPTURE=/mnt/<path>/journey360/work/run/cap1/cap.rpl
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/run_rehost.sh cap1 3000 RSX_REPLAY_CAPTURE=/mnt/<path>/journey360/work/run/cap1/cap.rpl RSX_REPLAY_FLIPS=0-100000 PS3_VERBOSE=0 PAD_CLOCK=flips PAD_SCRIPT=740:0x0008
     wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_glslang_host.sh
     wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_replay_vk.sh
     wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/make_console_shaders.sh /mnt/<path>/journey360/work/run/cap1/cap.rpl
 
-The replay needs Mesa's lavapipe (`mesa-vulkan-drivers`) and the Vulkan loader (`libvulkan-dev`) in WSL. `build_console.sh
+The run presses START at the title (frame 740) and records into the intro: the test host draws about one frame in
+five seconds, so 3000 seconds reach frame ~1200. `RSX_REPLAY_FLIPS` widens what the capture records of guest memory
+(by default frames 0-600 only, which leaves later frames white in the replay). The replay needs Mesa's lavapipe
+(`mesa-vulkan-drivers`) and the Vulkan loader (`libvulkan-dev`) in WSL. `build_console.sh
 xsdk` links the pack and bundle when `work\shaders\console` has them.
 
 ## 5. Build
