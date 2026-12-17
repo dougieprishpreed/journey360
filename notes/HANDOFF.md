@@ -53,7 +53,14 @@ interpreter, SPU work whose results nothing reads, and lifted code size.
   Run 129 (this round's lifts, the candidate's settings: MLAA and the post stage skipped): 1046 flips in 1480 s, no
   fault, no interpreter report in 24 minutes (each comes after 65,536 interpreted steps). Second entries in two more
   bodies (image 111, body 0x685410, at canon 0x1CF0; image 113 at 0x23F0) still miss, rarely: EXTRA_FUNCS next time.
-- Staged: E:\Apps\journey360\default.xex, SHA-256 7942206C..., 33,906,688 bytes; the .prxb files and rehost.bin
+- **First console boot** (that build): back to the dashboard during start-up. default.log ended with `[rehost] .jit
+  pool 0x800000 bytes, need 0x882000` and `no code pool of 8855552 bytes`: console/rehost/rehost_xsdk.S's pool, where
+  the game's PPU code is copied, was forever360's 8 MB; Journey's EBOOT, its two PRX modules and the trampolines take
+  8.5 MB. Now 12 MB (the image ends at 0x86020000). The test host maps its pool to fit, so it never met this; it
+  now prints `[rehost] code pool: ... needed, the console's .jit pool holds ...` at start, and `[mem] heap` every
+  10 s against the console's 48 MB newlib heap (run 131: ~4.5 MB to the title, without the renderer). That boot's
+  log also had the CPU benchmarks and every guest range committed or reserved: the steps before the pool work.
+- Staged: E:\Apps\journey360\default.xex, SHA-256 7C323AD5..., 33,910,784 bytes; the .prxb files and rehost.bin
   are unchanged from round 7 (no need to run 360convert again).
 - Also: `J360_DMA_CENSUS=<s>` (test host: DMA bytes by job image and direction), test-host threads named by role
   (thread_name.h, prctl), and the console's code is 33.8 MB (from 30.6): past the 32 MB a relative branch reaches,

@@ -8,7 +8,7 @@
 #include "f360_defaults.h"
 
 #include <pthread.h>
-#if defined(F360_XSDK)
+#if defined(F360_XSDK) || defined(__linux__)
 #include <malloc.h>   /* mallinfo (hw42) */
 #endif
 #include <stdio.h>
@@ -644,6 +644,16 @@ static void* watchdog(void* arg)
         sleep(1);
         if ((s + 1) % 10 == 0) {
             fprintf(stderr, "[rehost] %u s, %u flips\n", s + 1, s_flips);
+#if defined(__GLIBC__)
+            /* journey360 (round 8): the test host's heap, against the console's 48 MB (xsdk_heap_reserve_limit). The first
+             * console boot stopped at a pool sized for forever360's game; this host's 64-bit pointers make its figure a little
+             * high. */
+            {   static size_t held_max;
+                const struct mallinfo2 mi = mallinfo2();
+                if (mi.arena + mi.hblkhd > held_max) held_max = mi.arena + mi.hblkhd;
+                fprintf(stderr, "[mem] heap: %zu KB in use, %zu KB held (most so far %zu KB), %zu big blocks %zu KB\n",
+                        (mi.uordblks + mi.hblkhd) >> 10, (mi.arena + mi.hblkhd) >> 10, held_max >> 10, mi.hblks, mi.hblkhd >> 10); }
+#endif
             /* each guest thread's last import (and caller) and last syscall (its site and the LR there), as the
              * console's heartbeat writes them */
             for (unsigned i = 0; i < RH_TRAIL_SLOTS; i++) {

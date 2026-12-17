@@ -251,6 +251,9 @@ rh_enter:
     .size rh_enter, . - rh_enter
 
 # The pool the game's code is copied into: an image section xsdk marks executable (xsdk_jit_pool).
+# journey360 (round 8): 12 MB. forever360's 8 MB held Katamari; Journey needs 0x882000 (the EBOOT's 6.6 MB of code,
+# elfUAGold and HotLoadUAGold, the trampolines, 64 KB of alignment), and the first console boot exited with
+# "[rehost] .jit pool 0x800000 bytes, need 0x882000". The image still ends far below ~0x8C000000.
     .section .jit, "awx", @nobits
     .balign 0x10000
-    .skip 0x800000
+    .skip 0xC00000

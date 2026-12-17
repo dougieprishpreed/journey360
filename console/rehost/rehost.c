@@ -545,6 +545,14 @@ int rh_load(const char* elf_path, const char* patch_path, rh_image* img)
     const size_t sc_bytes = ((size_t)nsc_all * SC_TRAMP_BYTES + 0xFFFu) & ~(size_t)0xFFFu;
     const size_t r13_bytes = ((size_t)n13 * R13_TRAMP_BYTES + 0xFFFu) & ~(size_t)0xFFFu;
     const size_t want = code_round + mods_bytes + sc_bytes + r13_bytes + RH_PLATFORM_EXTRA;
+#if !defined(F360_XSDK)
+    {   /* journey360 (round 8): this host maps its pool to fit; the console's is a fixed .jit section (rehost_xsdk.S
+         * .skip 0xC00000). The first console boot stopped there: forever360's 8 MB, 0x882000 needed. */
+        enum { CONSOLE_JIT_POOL = 0xC00000 };
+        fprintf(stderr, "[rehost] code pool: 0x%zX bytes needed, the console's .jit pool holds 0x%X%s\n", want + 0x10000u,
+                (unsigned)CONSOLE_JIT_POOL, want + 0x10000u > CONSOLE_JIT_POOL ? ": TOO SMALL, enlarge it in rehost_xsdk.S" : "");
+    }
+#endif
     {   /* the pool's start 64 KB-aligned, so delta is too (rebase_text_consts moves a lis's immediate) */
         size_t got = 0;
         uint8_t* p = (uint8_t*)rh_code_pool(want + 0x10000u, &got);
