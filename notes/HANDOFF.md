@@ -4,6 +4,78 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
+## Round 6 (2026-12-17): the console renderer checked off the console
+
+Journey has no PC build, so nothing had run its RSX stream through ps3recomp's renderer before the console would.
+This round records it on the test host and replays it on the PC through the Vulkan backend in its Xenos mode (the
+console's path: rsx_hlsl_xenos's rewrites, vulkan4xenon's shader compiler xost), on Mesa's lavapipe.
+
+- Capture: `RSX_REPLAY_CAPTURE=<file>` on the linux64 host runs the draw engine on a backend that draws nothing
+  (console/platform/capture_linux64.c) and presents each flip (rehost_main.c frame_clock). Run 102: 768 flips, boot
+  to the title (6.9 M methods). Readbacks there return zeros (no GPU), so a capture holds no rendered pixel the
+  game reads back.
+- Replay: tools/rsx_replay_vk.c (headless, built by tools/xsdk/build_replay_vk.sh with glslang + SPIRV-Tools for the
+  x86-64 host from tools/xsdk/build_glslang_host.sh). `J360_REPLAY_SURFACES=<off>:<pitch>:<w>:<h>,...` also writes
+  those render targets at each kept present, `J360_REPLAY_STOP=<n>`, `J360_REPLAY_READLOG=1|2`,
+  `J360_REPLAY_REDCLEAR=<n>` (a readback check). Frames of run 102 in Xenos mode: the Santa Monica and thatgamecompany
+  logos, the title HUD ("START  New Journey") and the HDR desert scene with its sand sparkle and light shafts.
+- Fixed in ps3recomp (patch 0011):
+  - rsx_be_thread.c: the backend thread's vertex program buffer was 8192 bytes; the whole non-gathered block is
+    8224, so the position scale/offset at its end were cut off and every draw of the PC (non-Xenos) path collapsed.
+    The console's Xenos path gathers its constants and was not affected.
+  - rsx_hlsl_xenos.c, three rewrites xost needs (all 73 programs compile now with the optimiser on, as on the
+    console; tools/xsdk/check_shaders.py --optimize; 4 pixel programs past 64 registers need that optimiser):
+    1. Relative constant reads `vp_c[(B + a0.c) & 511]`: the gather keeps the window [lowest B, highest B + 64)
+       contiguous in vp_k and reads `vp_k[a0.c + slot]` (4 vertex programs: skinning).
+    2. The vertex decompiler's `_pc` state machine (an int select xost refuses): rebuilt as structured flow, a block
+       looping on itself as do/while, a skip over such a block as while, other forward skips as if (2 programs).
+    3. gl_FragCoord.zw (`_rsx_inv_w`): the vertex program passes w in TEXCOORD10 and the pixel program reads
+       1 / w from it (22 programs). glslang numbers interpolators by declaration order and Xenos links by semantic,
+       so the pixel input declares placeholder TEXCOORD8/9 before it (without them the PS's TEXCOORD10 met the VS's
+       TEXCOORD8: shafts, sun and sparkle gone). Every render target at frame 760 matches the unrewritten PC path.
+  - rsx_draw_engine.c: a transfer reading a zeta through guest memory (with `J360_GPU_COPIES=0`; below for the
+    default). The engine looked up colour surfaces only, so such a copy kept guest memory's zeros. Now the depth is
+    converted on the GPU (depth_as_color, as a texture read of the zeta is, since the console's depth reads back only
+    as D32) and stored as the guest's Z24S8 words; logged with `RSX_ENGINE_COHERENCE_LOG`. The replay's words match
+    a D32 readback of the same rows.
+  - rsx_vulkan_backend.c: depth_as_color's encode clamps to 0xFFFFFF (at depth 1.0 the float sum rounded to 2^24 and
+    the far plane came out 0xFF0000). RSX_VK_HEADLESS builds without SDL.
+  - `J360_TEX_REPORT=<frames>`: the texture cache's size (images and MB) every that many frames.
+- Console shaders: tools/xsdk/make_console_shaders.sh replays a capture, checks every program against xost and
+  writes work/shaders/console (f360_shader_pack.c: 73 programs' SPIR-V; f360_bundle.c: their Xenos containers),
+  which build_console.sh links. The console then compiles nothing for what the capture saw (boot, logos, title).
+- Cloth and sand floats: the seven images that needed the exact SPU float forms (rounds 3 and 4) now build with the
+  approximate forms clamped to +-FLT_MAX (console/rehost/j360_spu_saturate.h, force-included,
+  `J360_SPU_SATURATE_JOBS`), as the SPU saturates: x/0 gives the largest float instead of inf and then NaN.
+  Image 0x58D280: 89k instructions (exact: 191k, plain approximate: 86k). work/vmx/j360_sat_test.c under qemu: the
+  divide idiom finite everywhere, within 2 ulp of the exact forms, +-FLT_MAX where the SPU gives its extended-range
+  maximum (0x7FFFFFFF, a NaN on the host). Run 103 (360 s, fitted data, `F360_NAN_PUTS=1`): 692 flips, the cloth
+  and sand images dispatched about twice as often as in run 101, no "Invalid sound volume nan", no SandTex
+  assertion, NaN PUTs only from image 117 (post-processing of RSX surfaces, which nothing renders on the test host).
+  The XEX is 1.1 MB smaller (30.4 MB).
+- **Readbacks kept off the console's CPU** (`J360_GPU_COPIES`, on in f360_defaults.h). From the title on Journey
+  copies, with NV3089 every frame, its tonemapped scene (0x09DA0000) into main memory 0x0D075F00 for Edge MLAA (an
+  SPU job, PM image 117, writing 0x0D435F00, which the last pass samples) and its depth (zeta 0x08B00000) at half
+  size into 0x0CF94F00, which the pass building the quarter-size depth samples (capture: both from present 620,
+  once a frame; 0x0D075F00 is never sampled by the GPU). Through guest memory each is a readback, and on the
+  console vulkan4xenon reads a target out of write-combined memory with 32-bit loads (xsdk `get_words`; xsdk
+  docs/HARDWARE.md: 21 MB/s, 80 with vec_ld), whole rows for each of a copy's two transfers: ~7 MB, by those rates
+  ~0.35 s a frame for each copy. Now cellGcmSys.c's NV3089 asks the engine first (`rsx_draw_engine_gpu_copy`): a copy of a
+  drawn colour surface or Z24S8 depth into main memory is recorded and neither read back nor copied. A texture
+  bound at the destination is the depth converted on the GPU (depth_as_color, full size; the texture's normalised
+  coordinates take it at half) or the surface, and a texture with the surface's size and the copy's pitch elsewhere
+  in main memory (Edge MLAA's output) is the surface: the frame without MLAA's edge smoothing. Records last 4
+  frames; hw62's kept decodes skip such textures. The capture still records the pair (GREAD + GWROTE), which the
+  replay pairs again. Replay, frame 760: the title scene behind "New Journey" (it was black: the capture's MLAA
+  input is zeros), the glow target 0x098D8000 drawn from the kept depth. The SPU job still runs, on stale input.
+- Memory at the title (replay, `J360_TEX_REPORT=60`): 118 textures with images, 23 MB. Estimate: forever360's console
+  had 363 MB free after the renderer started with an 8.5 MB XEX, so ~341 MB with ours; less round 5's 270 MB of
+  guest data and these 23 MB leaves ~48 MB, above the draw engine's low-memory rule (44 MB). The beat logs will say.
+- Run 104 (240 s, fitted data, this round's code): 663 flips (run 101: 645), no NaN, no assertion, no fault.
+  The candidate console build (this state) is staged in E:\Apps\journey360 (default.xex, SHA-256 CBE133D4...).
+- Still for the console: frame rate (the test host doesn't show it: ~0.2 frames a second at the title under qemu),
+  free memory from the beat logs, how the title looks on V4X, and gameplay past "New Journey".
+
 ## Round 5 (2026-12-17): textures fitted to the 360's memory
 
 Journey loads every wad at boot (all 101 files in Data/Wads; run 100's file log) and keeps their textures in RSX

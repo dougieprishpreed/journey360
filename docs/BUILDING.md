@@ -39,7 +39,24 @@ to `work\loader`, `360convert_work\prx` to `work\prx` and `360convert_work\rehos
 `build_console.sh xsdk` applies `tools/xsdk/patches` to xSDK (logging, heap, pthread and the 720p-on-interlaced
 output fix) and rebuilds it.
 
-## 4. Build
+## 4. Shaders ahead of time (optional)
+
+Journey has no PC build to collect its shaders from, so they come from the test host: a run with the renderer
+recording what it is given, replayed on the PC through the same Vulkan backend in the console's Xenos mode. The
+renderer's programs are then compiled for the console (each checked against vulkan4xenon's compiler) and linked
+into `default.xex` as a shader pack and a Xenos bundle; programs the capture didn't see are still compiled on the
+console. The pack and bundle are made from the game, so they stay in `work\shaders\console` (never in the repository).
+
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_console.sh linux64
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/run_rehost.sh cap1 1200 RSX_REPLAY_CAPTURE=/mnt/<path>/journey360/work/run/cap1/cap.rpl
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_glslang_host.sh
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_replay_vk.sh
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/make_console_shaders.sh /mnt/<path>/journey360/work/run/cap1/cap.rpl
+
+The replay needs Mesa's lavapipe (`mesa-vulkan-drivers`) and the Vulkan loader (`libvulkan-dev`) in WSL. `build_console.sh
+xsdk` links the pack and bundle when `work\shaders\console` has them.
+
+## 5. Build
 
     wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_console.sh xsdk
 

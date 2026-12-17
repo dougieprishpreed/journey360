@@ -22,6 +22,7 @@ ap.add_argument("out", type=Path)
 ap.add_argument("--v4x", type=Path, default=Path("/opt/forever360-xsdk/deps/vulkan4xenon"))
 ap.add_argument("--plain", action="store_true", help="the cache dir holds bare NNNN.{vert,frag}.spv files")
 ap.add_argument("--xost", type=Path, default=Path("/opt/forever360-xsdk/deps/xsdk/xenos-toolchain"))
+ap.add_argument("--optimize", action="store_true", help="xost's optimiser on, as vulkan4xenon compiles on the console")
 args = ap.parse_args()
 
 sys.path.insert(0, str(args.v4x / "tools"))
@@ -39,7 +40,7 @@ for i, f in enumerate(sorted(args.cache.glob("*.spv"))):
         err = io.StringIO()
         try:
             with redirect_stderr(err):
-                build_shaders.lower(args.xost, spirv, Path(name + ".spv"))
+                build_shaders.lower(args.xost, spirv, Path(name + ".spv"), optimize=args.optimize)
             ok += 1
             rows.append(f"ok      {name}")
         except SystemExit as e:
@@ -54,14 +55,14 @@ for i, f in enumerate(sorted(args.cache.glob("*.spv"))):
     key_len, nwords = hdr[11], hdr[12]
     key = d[52:52 + key_len].decode("latin-1")
     spirv = d[52 + key_len:52 + key_len + 4 * nwords]
-    stage = "vert" if key[0] == "0" else "frag"
+    stage = "vert" if key[0] in "0x" else "frag"   # journey360: Xenos mode keys are 'x' and 'y'
     name = f"{i:04d}.{stage}"
     (args.out / f"{name}.spv").write_bytes(spirv)
     (args.out / f"{name}.hlsl").write_text(key[1:])
     err = io.StringIO()
     try:
         with redirect_stderr(err):
-            build_shaders.lower(args.xost, spirv, Path(name + ".spv"))
+            build_shaders.lower(args.xost, spirv, Path(name + ".spv"), optimize=args.optimize)
         ok += 1
         rows.append(f"ok      {name}  {f.name}  {len(key) - 1} HLSL bytes")
     except SystemExit as e:

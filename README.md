@@ -7,8 +7,9 @@ RSX drawing through ps3recomp's Vulkan renderer on vulkan4xenon. It is built wit
 
 **Status: work in progress, a console test candidate.** On the test host (a big-endian PowerPC Linux build run
 under qemu, far slower than a console) the game boots, gets through its startup load and keeps drawing frames with
-all its SPU job chains, the cloth and post-processing included, with no stall in a 10-minute run. Whether it plays
-on a console is what the candidate build shows. See "Progress" below.
+all its SPU job chains, the cloth and post-processing included, with no stall in a 10-minute run. Its drawing,
+recorded there and replayed on a PC through the same renderer the console uses, shows the logos and the title
+screen. Whether it plays on a console is what the candidate build shows. See "Progress" below.
 
 No game data is in this repository. You need your own copy of Journey from the PlayStation Store: its `.pkg` and its
 license (`.rap`).
@@ -40,7 +41,8 @@ of the sound streams) are stored shortened, and the port finds them under those 
 - Done: package unpacking and decryption (PKG, RAP, NPDRM SELF/SPRX, EDAT), the re-host loader, the PRX modules, the
   file system (including stream reads and the shortened names), the SPURS policy modules and job overlays (lifted),
   the EDAT license check, the startup load, the nine per-frame SPU job chains (particles, ribbons, fluid, sand,
-  cloth, voxels, dunes), shaders compiled on the console (glslang + SPIRV-Tools) with a cache beside the XEX.
+  cloth, voxels, dunes), the boot and title screen's shaders built into `default.xex` (others compiled on the
+  console, glslang + SPIRV-Tools, with a cache beside the XEX).
 - Fixed in round 3: SPU jobs' memory-check guard words, the SPURS kernel area some jobs read, the command buffer's
   wrap, the scarf cloth's float precision, RSX reports landing in the command buffer, and the report area the
   post-processing needs.
@@ -48,6 +50,12 @@ of the sound streams) are stored shortened, and the port finds them under those 
   buffer).
 - Round 5: the large textures one mip level smaller (360convert), as Journey keeps every texture loaded and the
   360 holds each one twice (the game's copy and the GPU's).
+- Round 6: the renderer checked off the console (a recording of the test host's drawing replayed through the
+  console's renderer path on a PC). All 73 shader programs of the boot and title now compile for the 360 (about a
+  third were refused before), the glow effects get their depth, and the cloth and sand jobs run without NaN on less
+  than half the code the exact SPU float forms took. The two full-screen copies Journey makes every frame for its
+  SPU anti-aliasing and its glow now stay on the GPU; read back on the 360 they would have cost about 0.7 s a
+  frame. The frame is drawn without the SPU anti-aliasing (MLAA).
 - Next: console test results, then whatever they show.
 
 ## Credits

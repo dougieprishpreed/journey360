@@ -119,6 +119,11 @@ static const char* const k_f360_env_defaults[][2] = {
      * a second and the movies at about 15. */
     { "VK_DRAW_BATCH", "1" },
 #endif
+    /* journey360 (round 6): rsx_draw_engine.c rsx_draw_engine_gpu_copy. From the title on Journey copies its scene and
+     * its depth into main memory every frame (Edge MLAA's input, the glow passes' depth); each copy read back to
+     * guest memory costs the console ~0.35 s a frame (write-combined reads). Kept on the GPU, and the frame drawn
+     * without MLAA's edge smoothing. Every build (the replay too, tools/rsx_replay_vk.c). =0: through guest memory. */
+    { "J360_GPU_COPIES", "1" },
 };
 
 static inline void f360_apply_env_defaults(void)

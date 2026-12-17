@@ -230,7 +230,7 @@ index 846f0a71..d755fc72 100644
          }
      }
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 84a63708..52166e5c 100644
+index 84a63708..746c3835 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -1270,6 +1270,9 @@ unsigned long long ps3_ms_now(void)
@@ -243,7 +243,44 @@ index 84a63708..52166e5c 100644
  static int s_report_hold_pass = 0;    /* this drain stopped on a held GET_REPORT */
  /* The park the walker is waiting on (0 = none), the `put` it saw there, and
   * since when it has stood with that put: the jump-park grace in the walker. */
-@@ -2124,8 +2127,25 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+@@ -1425,6 +1428,23 @@ static void nv3089_engine_wrote(u32 dst_pitch, u32 x0, u32 y0, u32 x1, u32 y1)
+                                 x1 - x0, y1 - y0);
+ }
+ 
++/* journey360 (J360_GPU_COPIES): a copy of a drawn surface or depth into main memory that the draw engine keeps on the
++ * GPU (rsx_draw_engine_gpu_copy): then neither the readback nor the guest-memory copy happens. Returns 1 when kept. */
++static int nv3089_engine_gpu_copy(u32 in_pitch, u32 dst_pitch, u32 out_w, u32 out_h, u32 x0, u32 y0, u32 x1, u32 y1)
++{
++    if (!rsx_draw_engine_enabled() || !out_w || !out_h || x1 <= x0 || y1 <= y0 || s_gcm2d.dst_dma != 0xFEED0001u)
++        return 0;
++    const u32 u0 = s_nv3089.in_uv & 0xFFFF, v0 = s_nv3089.in_uv >> 16;   /* 12.4 */
++    const u32 sx0 = (u32)(nv3089_origin(u0) >> 20), sy0 = (u32)(nv3089_origin(v0) >> 20);
++    const u32 sx1 = (u32)((nv3089_origin(u0) + (u64)(out_w - 1) * s_nv3089.ds_dx) >> 20);
++    const u32 sy1 = (u32)((nv3089_origin(v0) + (u64)(out_h - 1) * s_nv3089.dt_dy) >> 20);
++    if (sx1 < sx0 || sy1 < sy0) return 0;
++    const u32 loc = (s_nv3089.src_dma != 0xFEED0001u) ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN;
++    return rsx_draw_engine_gpu_copy(loc, s_nv3089.in_off + sy0 * in_pitch + sx0 * 4u, in_pitch, sx1 - sx0 + 1u,
++                                    sy1 - sy0 + 1u, RSX_LOCATION_MAIN, s_gcm2d.dst_offset + y0 * dst_pitch + x0 * 4u,
++                                    dst_pitch, x1 - x0, y1 - y0);
++}
++
+ /* A guest-memory row copy with the same reservation bookkeeping a coherent
+  * PPU store does (ppu_loader.cpp VM_WRITE_COH), once per row instead of per
+  * pixel: an SPU holding a reservation on a 128-byte line the row overwrites
+@@ -1650,6 +1670,12 @@ static void nv3089_blit(void)
+     u32 dbpp = (s_gcm2d.color_fmt == 4u /* R5G6B5 */) ? 2u
+              : (s_gcm2d.color_fmt == 1u /* Y8 */)     ? 1u : 4u;
+     u32 bpp = (sbpp == dbpp) ? sbpp : 4u;
++    if (bpp == 4 && !dst_local) {   /* journey360: J360_GPU_COPIES */
++        const u32 gx0 = out_x > cx0 ? out_x : cx0, gy0 = out_y > cy0 ? out_y : cy0;
++        const u32 gx1 = (out_x + out_w < cx1) ? out_x + out_w : cx1;
++        const u32 gy1 = (out_y + out_h < cy1) ? out_y + out_h : cy1;
++        if (nv3089_engine_gpu_copy(in_pitch, dst_pitch, out_w, out_h, gx0, gy0, gx1, gy1)) return;
++    }
+     if (bpp == 4) nv3089_engine_read(in_pitch, out_w, out_h);
+     /* NV3089_ROWCOPY (default 1): an unscaled blit copies a row at a time.
+      * The per-pixel loop pays a vm_read32 and a vm_write32 per pixel -- the
+@@ -2124,8 +2150,25 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
      *getoff = land;
  }
  
@@ -269,7 +306,7 @@ index 84a63708..52166e5c 100644
      /* Only ever called on a recovery (bad branch, stuck get), and capped, so
       * it no longer hides behind GCM_RECDBG: the words the walker stopped on
       * are the one thing a run that wedged once in three can still tell us,
-@@ -2528,9 +2548,21 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
+@@ -2528,9 +2571,21 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
          const u64 ts = gcm_report_timestamp();
          const int main_mem = s_report_dma == 0xFEED0001u || s_report_dma == 0xBAD68000u;
          { static int rn = 0; if (PS3_LOG_FIRST(rn, 6)) printf("[GET_REPORT] type=%u off=0x%X dma=0x%08X%c", v >> 24, off, s_report_dma, 10); }
@@ -293,7 +330,7 @@ index 84a63708..52166e5c 100644
              if (rea) {
                  vm_write32(rea, (u32)(ts >> 32));
                  vm_write32(rea + 4u, (u32)ts);
-@@ -3078,7 +3110,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -3078,7 +3133,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
          }
          if ((w & 3) == 2) {                    /* CALL: offset | 2 */
              { u32 tgt = w & 0x1FFFFFFCu;
@@ -302,7 +339,7 @@ index 84a63708..52166e5c 100644
                if (s_fm_on) fm_end('C', s_fifo_getoff, tgt);   /* forever360 (hw62) */
                s_fifo_calloff = s_fifo_getoff + 4;
                s_fifo_getoff  = tgt; }
-@@ -3562,7 +3594,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -3562,7 +3617,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
       * ring start, and the resync dropped them: inFAMOUS 2 stopped presenting
       * for good that way in about one New Marais run in five ("stuck-get" at a
       * self-jump with no "jump-park" before it). */
@@ -313,7 +350,7 @@ index 84a63708..52166e5c 100644
        if (s_sema_blocked_pass || s_park_pass || s_report_hold_pass) {
            stuck = 0; last = s_fifo_getoff;
            s_sema_blocked_pass = 0; s_park_pass = 0; s_report_hold_pass = 0; }
-@@ -3728,18 +3763,21 @@ static void gcm_fifo_next_segment(u32 ctx)
+@@ -3728,18 +3786,21 @@ static void gcm_fifo_next_segment(u32 ctx)
      if (s_gcm_kick_ev) SetEvent(s_gcm_kick_ev);          /* start the walker now */
      /* The walker is a whole lap behind only if it is still inside the next
       * segment. Bounded on no progress, like the recycle wait below. */
@@ -341,7 +378,7 @@ index 84a63708..52166e5c 100644
      }
      vm_write32(ctx + 0x0, next);
      vm_write32(ctx + 0x8, next);
-@@ -3809,21 +3847,53 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
+@@ -3809,21 +3870,53 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
      int spins = 0, idle = 0;
      u32 last_get = s_fifo_getoff;
      s_fifo_recycle_waiting = 1;
@@ -401,7 +438,7 @@ index 84a63708..52166e5c 100644
      }
  
      vm_write32(ctx_ea + 0x8, begin);                    /* recycle ring to base */
-@@ -4834,9 +4904,13 @@ void* cellGcmGetNotifyDataAddress(u32 index)
+@@ -4834,9 +4927,13 @@ void* cellGcmGetNotifyDataAddress(u32 index)
   *
   * It returns the timestamp, like cellGcmGetTimeStamp, whose body this is with
   * a location the report table does not distinguish. */
@@ -416,7 +453,7 @@ index 84a63708..52166e5c 100644
  
      if (index >= CELL_GCM_MAX_REPORT_COUNT)
          return 0;
-@@ -5204,11 +5278,26 @@ void cellGcmSortRemapEaIoAddress(void)
+@@ -5204,11 +5301,26 @@ void cellGcmSortRemapEaIoAddress(void)
      /* No-op: IO address remapping not required for recomp */
  }
  
@@ -445,7 +482,7 @@ index 84a63708..52166e5c 100644
      if (index >= CELL_GCM_MAX_REPORT_COUNT) {
          printf("[cellGcmSys] WARNING: GetReportDataAddressLocation index %u out of range\n", index);
          return NULL;
-@@ -5219,7 +5308,10 @@ CellGcmReportData* cellGcmGetReportDataAddressLocation(u32 index, u32 location)
+@@ -5219,7 +5331,10 @@ CellGcmReportData* cellGcmGetReportDataAddressLocation(u32 index, u32 location)
  /* Get report value at index with location */
  u32 cellGcmGetReportDataLocation(u32 index, u32 location)
  {
@@ -457,6 +494,572 @@ index 84a63708..52166e5c 100644
  
      if (index >= CELL_GCM_MAX_REPORT_COUNT)
          return 0;
+diff --git a/libs/video/rsx_be_thread.c b/libs/video/rsx_be_thread.c
+index 5944a4a7..e0ffb0d6 100644
+--- a/libs/video/rsx_be_thread.c
++++ b/libs/video/rsx_be_thread.c
+@@ -565,7 +565,9 @@ static u32 gather_vs(u8* dst, u32 cap)
+ }
+ /* forever360 (hw36): the program's vertex block gathered first, so a draw's record is reserved at its size: hw35's
+  * reserved the whole 7.5 KB block's room each draw (~900 a flip), of which the gather filled a few hundred bytes. */
+-static u8 s_vs_tmp[8192] __attribute__((aligned(16)));
++/* journey360: room for the whole block (512 slots and the two epilogue slots, 8224 bytes), which a backend that
++ * doesn't gather passes whole: at 8192 the position epilogue was cut off and every draw collapsed to a point. */
++static u8 s_vs_tmp[8192 + 32] __attribute__((aligned(16)));
+ static u32 gather_vs_tmp(void)
+ {
+     const u32 cap = s_vs_src_bytes < sizeof s_vs_tmp ? A16(s_vs_src_bytes) : (u32)sizeof s_vs_tmp;
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index d2c8e021..156f21ac 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -1908,12 +1908,14 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
+     }
+ }
+ 
++static int eng_guest_read_zeta(u32 location, u32 offset, u32 pitch, u32 w, u32 h);   /* journey360, below */
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
+ {
+     if (s_rpl_state > 0) rpl_rec(RPL_GREAD, 5, location, offset, pitch, w, h, 0);
+     if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
+     u32 xb = 0, y = 0;
+     const u32 slot = eng_surface_at(location, offset, pitch, &xb, &y);
++    if (slot == ENG_INVALID && eng_guest_read_zeta(location, offset, pitch, w, h)) return;
+     if (slot == ENG_INVALID) {
+         if (eng_coherence_log())
+             fprintf(stderr, "[rsx engine] guest_read %u:0x%08X %ux%u: no surface\n",
+@@ -2946,6 +2948,206 @@ static int eng_zdepth_to_guest(u32 slot)
+     return 1;
+ }
+ 
++/* journey360: the zeta that holds a transfer's source address (its pitch, inside what it covers), or ENG_INVALID. */
++static u32 eng_zeta_at(u32 location, u32 offset, u32 pitch)
++{
++    for (u32 i = 0; i < g.n_zdepths; i++) {
++        const eng_zdepth* z = &g.zdepths[i];
++        if (!z->handle || z->location != location || z->pitch != pitch || offset < z->offset) continue;
++        const u32 d = offset - z->offset;
++        if (d / pitch >= z->h || d % pitch >= z->w * 4u) continue;
++        return i;
++    }
++    return ENG_INVALID;
++}
++
++/* journey360: a Z24S8 zeta's depth as the A8R8G8B8 texels its words read as, over the part drawn, converted on the GPU
++ * (depth_as_color, as a texture read of the zeta is) and kept until the next depth write; 0 where that can't be done. */
++static u32 eng_zdepth_conv_full(u32 zs)
++{
++    eng_zdepth* z = &g.zdepths[zs];
++    const u32 uw = z->used_w < z->w ? z->used_w : z->w;
++    const u32 uh = z->used_h < z->h ? z->used_h : z->h;
++    if (z->zfmt == 1u || !g.be->depth_as_color || s_depth_via_guest || rsx_texture_argb_is_rgba() || !uw || !uh)
++        return 0;
++    if (z->conv && z->conv_serial == z->depth_serial && z->conv_fmt == RSX_TEX_FMT_A8R8G8B8 &&
++        z->conv_w == uw && z->conv_h == uh)
++        return z->conv;
++    const u32 tex = g.be->depth_as_color(g.be->user, z->handle, uw, uh, RSX_TEX_FMT_A8R8G8B8);
++    if (!tex) return 0;
++    if (z->conv && z->conv != tex) g.be->texture_release(g.be->user, z->conv);
++    z->conv = tex;
++    z->conv_w = uw; z->conv_h = uh; z->conv_fmt = RSX_TEX_FMT_A8R8G8B8;
++    z->conv_serial = z->depth_serial;
++    return tex;
++}
++
++/* journey360: a zeta a transfer reads. Journey copies its depth at half size to main memory every frame and builds
++ * from that the quarter-size depth its glow passes test against; with the zeta left out the copy held whatever guest
++ * memory had, depth 0, and those passes drew nothing. The depth goes through eng_zdepth_conv_full: converted on the
++ * GPU into the A8R8G8B8 texels the guest's Z24S8 words decode to, then read back as colour and stored as the colour
++ * path stores it. The console's depth reads back only as D32 (vk_eng_depth_readback), so its D24S8 needs this way.
++ * Else, and for Z16, eng_zdepth_to_guest stores the whole zeta. Returns 0 when no zeta holds the address (the
++ * caller's colour path then logs it). With J360_GPU_COPIES (below) Journey's copies don't come here. */
++static int eng_guest_read_zeta(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
++{
++    const u32 zs = eng_zeta_at(location, offset, pitch);
++    if (zs == ENG_INVALID) return 0;
++    eng_zdepth* z = &g.zdepths[zs];
++    const u32 d = offset - z->offset, x = (d % pitch) / 4u, y = d / pitch;
++    const u32 conv = eng_zdepth_conv_full(zs);
++    if (!conv || x >= z->conv_w || y >= z->conv_h) {
++        const int ok = eng_zdepth_to_guest(zs);
++        if (eng_coherence_log())
++            fprintf(stderr, "[rsx engine] guest_read %u:0x%08X %ux%u <- depth 0x%08X through guest memory: %s\n",
++                    location, offset, w, h, z->offset, ok ? "stored" : "not stored");
++        return 1;
++    }
++    if (w > z->conv_w - x) w = z->conv_w - x;
++    if (h > z->conv_h - y) h = z->conv_h - y;
++    u8* rows = eng_coherence_buffer(w * 4u * h);
++    if (!rows) return 1;
++    g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
++    g.be->readback(g.be->user, conv, x, y, w, h, rows, w * 4u);
++    if (eng_coherence_log())
++        fprintf(stderr, "[rsx engine] guest_read %u:0x%08X %ux%u <- depth 0x%08X as colour at %u,%u: %u non-zero"
++                        " pixels\n", location, offset, w, h, z->offset, x, y, eng_nonzero_pixels(rows, w * h, 4u));
++    for (u32 r = 0; r < h; r++) {
++        u8* src = rows + (size_t)r * w * 4u;
++        eng_row_convert(src, src, w, 0, 1);   /* R,G,B,A -> the guest's A,R,G,B: the Z24S8 word's bytes */
++        u8* dst = (u8*)eng_guest_ptr(NULL, location, offset + r * pitch, w * 4u);
++        if (dst) {
++            if (rsx_tiling_active()) rsx_tiled_write(&s_eng_mem, location, offset + r * pitch, src, w * 4u);
++            else                     memcpy(dst, src, w * 4u);
++        }
++        if ((r == h / 8u || r == h / 2u) && eng_coherence_log()) {
++            fprintf(stderr, "[rsx engine]   row %u, every 128th word:", r);
++            for (u32 c = 0; c < w; c += 128u)
++                fprintf(stderr, " %02X%02X%02X%02X", src[c * 4u], src[c * 4u + 1u], src[c * 4u + 2u], src[c * 4u + 3u]);
++            fprintf(stderr, "\n");
++        }
++    }
++    return 1;
++}
++
++/* journey360 (J360_GPU_COPIES, on in console/rehost/f360_defaults.h): a transfer of a drawn colour surface or depth
++ * into main memory, kept on the GPU. From its title on Journey copies every frame its tonemapped scene (0x09DA0000)
++ * into main memory for Edge MLAA, an SPU job whose output the last pass samples, and its depth at half size for the
++ * pass that builds the quarter-size depth its glow draws test against. Through guest memory each is a readback: on
++ * the console vulkan4xenon reads the target out of write-combined memory with 32-bit loads, ~21 MB/s (xsdk
++ * docs/HARDWARE.md), and each copy's two transfers read whole rows, 7 MB: ~0.35 s a frame each. Here the transfer
++ * leaves guest memory alone (cellGcmSys.c, NV3089) and the engine records it. A texture bound at its destination is
++ * the depth converted on the GPU or the surface itself, and a texture of the surface's size with the copy's pitch
++ * elsewhere in main memory, Edge MLAA's output, is the surface too: the frame without MLAA's edge smoothing. The SPU
++ * job still runs, on what guest memory held. */
++typedef struct {
++    u32 dst_offset, dst_pitch, dst_bytes;   /* the main memory the transfer covers */
++    u32 src_location, src_offset;           /* the source surface's or zeta's own address, to know its slot again */
++    int zeta;                               /* 1: g.zdepths[slot], 0: g.surfaces[slot] */
++    u32 slot;
++    u32 frame;                              /* g.frames when it was made */
++} eng_gpu_copy_rec;
++#define ENG_GPU_COPIES 8
++static eng_gpu_copy_rec s_gcopy[ENG_GPU_COPIES];
++static int s_gcopy_on = -1;
++
++static int eng_gpu_copies_on(void)
++{
++    if (s_gcopy_on < 0) { const char* e = getenv("J360_GPU_COPIES"); s_gcopy_on = e && *e && strcmp(e, "0") != 0; }
++    return s_gcopy_on;
++}
++
++int rsx_draw_engine_gpu_copy(u32 src_location, u32 src_offset, u32 src_pitch, u32 sw, u32 sh,
++                             u32 dst_location, u32 dst_offset, u32 dst_pitch, u32 dw, u32 dh)
++{
++    if (!eng_gpu_copies_on() || !g.ready || dst_location != RSX_LOCATION_MAIN || !src_pitch || !dst_pitch ||
++        !sw || !sh || !dw || !dh)
++        return 0;
++    int zeta = 0;
++    u32 xb = 0, y = 0;
++    u32 slot = eng_surface_at(src_location, src_offset, src_pitch, &xb, &y);
++    if (slot != ENG_INVALID) {
++        if (eng_transfer_bpp(g.surfaces[slot].fmt) != 4u || !g.be->surface_view) return 0;
++    } else {
++        slot = eng_zeta_at(src_location, src_offset, src_pitch);
++        if (slot == ENG_INVALID || g.zdepths[slot].zfmt == 1u || !g.be->depth_as_color || !g.be->surface_view ||
++            s_depth_via_guest || rsx_texture_argb_is_rgba())
++            return 0;
++        zeta = 1;
++    }
++    if (s_rpl_state > 0) {   /* in a capture as the read and the write it replaces, which the replay pairs again */
++        rpl_rec(RPL_GREAD, 5, src_location, src_offset, src_pitch, sw, sh, 0);
++        rpl_rec(RPL_GWROTE, 5, dst_location, dst_offset, dst_pitch, dw, dh, 0);
++    }
++    eng_gpu_copy_rec* r = NULL;
++    for (u32 i = 0; i < ENG_GPU_COPIES && !r; i++)
++        if (s_gcopy[i].dst_pitch && s_gcopy[i].dst_offset == dst_offset) r = &s_gcopy[i];
++    for (u32 i = 0; i < ENG_GPU_COPIES && !r; i++)
++        if (!s_gcopy[i].dst_pitch || g.frames - s_gcopy[i].frame > 4u) r = &s_gcopy[i];
++    if (!r) r = &s_gcopy[0];
++    const int fresh = r->dst_offset != dst_offset || !r->dst_pitch;
++    r->dst_offset = dst_offset; r->dst_pitch = dst_pitch; r->dst_bytes = (dh - 1u) * dst_pitch + dw * 4u;
++    r->zeta = zeta; r->slot = slot; r->frame = g.frames;
++    r->src_location = zeta ? g.zdepths[slot].location : g.surfaces[slot].location;
++    r->src_offset = zeta ? g.zdepths[slot].offset : g.surfaces[slot].offset;
++    static u32 logs;
++    if (fresh && PS3_LOG_FIRST(logs, 16))
++        fprintf(stderr, "[rsx engine] kept on the GPU: %s 0x%08X (%ux%u from %u:0x%08X) -> main 0x%08X %ux%u pitch %u\n",
++                zeta ? "depth" : "surface", r->src_offset, sw, sh, src_location, src_offset, dst_offset, dw, dh,
++                dst_pitch);
++    return 1;
++}
++
++/* journey360 (J360_GPU_COPIES): the copy kept on the GPU a texture in main memory takes, or NULL. */
++static const eng_gpu_copy_rec* eng_gpu_copy_find(u32 location, u32 offset, u32 format, u32 w, u32 h, u32 pitch,
++                                                 int cube, int is3d, u32 levels)
++{
++    if (s_gcopy_on <= 0 || location != RSX_LOCATION_MAIN) return NULL;
++    const u32 base_fmt = format & RSX_TEX_FMT_BASE_MASK & ~(u32)RSX_TEX_FMT_UNNORM;
++    if (base_fmt != RSX_TEX_FMT_A8R8G8B8 || !(format & RSX_TEX_FMT_LINEAR) || cube || is3d || levels > 1) return NULL;
++    for (int pass = 0; pass < 2; pass++)
++        for (u32 i = 0; i < ENG_GPU_COPIES; i++) {
++            const eng_gpu_copy_rec* r = &s_gcopy[i];
++            if (!r->dst_pitch || g.frames - r->frame > 4u) continue;
++            const u32 loc = r->zeta ? g.zdepths[r->slot].location : g.surfaces[r->slot].location;
++            const u32 off = r->zeta ? g.zdepths[r->slot].offset : g.surfaces[r->slot].offset;
++            if (loc != r->src_location || off != r->src_offset) continue;   /* the slot holds another target now */
++            const eng_surface* s = r->zeta ? NULL : &g.surfaces[r->slot];
++            if (pass == 0) {   /* the copy's own destination: a colour copy as the whole surface only */
++                if (offset == r->dst_offset && (!s || (w == s->w && h == s->h))) return r;
++            } else if (s && pitch == r->dst_pitch && w == s->w && h == s->h &&
++                       (offset + pitch * h <= r->dst_offset || offset >= r->dst_offset + r->dst_bytes)) {
++                return r;   /* an SPU job's output of the copy (Edge MLAA) */
++            }
++        }
++    return NULL;
++}
++
++/* journey360 (J360_GPU_COPIES): the view a texture in main memory takes from a copy kept on the GPU, or 0. */
++static u32 eng_gpu_copy_view(const rsx_dsp_texture* t, const u32* target_slots, u32 n_targets)
++{
++    if (s_gcopy_on <= 0 || !g.be->surface_view) return 0;
++    const eng_gpu_copy_rec* hit = eng_gpu_copy_find(t->location, t->offset, t->format, t->width, t->height, t->pitch,
++                                                    (int)t->cubemap, t->dimension == 3, t->mipmaps);
++    if (!hit) return 0;
++    u32 view = 0;
++    if (hit->zeta) {
++        const u32 conv = eng_zdepth_conv_full(hit->slot);
++        if (conv) view = g.be->surface_view(g.be->user, conv, t->remap & 0xFFFFu, t->format);
++        g.zdepths[hit->slot].last_use = g.frames;
++    } else {
++        for (u32 k = 0; k < n_targets; k++) if (target_slots[k] == hit->slot) return 0;   /* being drawn now */
++        eng_surface* s = &g.surfaces[hit->slot];
++        view = g.be->surface_view(g.be->user, s->handle, t->remap & 0xFFFFu, t->format);
++        s->last_use = g.frames;
++    }
++    static u32 logs;
++    if (view && PS3_LOG_FIRST(logs, 8))
++        fprintf(stderr, "[rsx engine] texture main 0x%08X %ux%u pitch %u from the %s kept on the GPU (0x%08X)\n",
++                t->offset, t->width, t->height, t->pitch, hit->zeta ? "depth" : "surface", hit->src_offset);
++    return view;
++}
++
+ /* A depth write or clear through the current zeta, recorded with what the
+  * guest-memory copy needs to lay it out. */
+ static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
+@@ -5822,7 +6024,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             const unsigned long long ta0 = eng_tk();
+             const eng_unit_again* a = ua_find(u, ureg, usz1);
+             u32 hnd = 0;
+-            if (a && a->surf_gen == s_surf_gen)
++            if (a && a->surf_gen == s_surf_gen &&   /* journey360: not one a copy kept on the GPU takes */
++                !eng_gpu_copy_find(a->location, a->offset, a->format, a->w, a->h, a->pitch, (int)a->cube, a->depth > 1u,
++                                   a->levels))
+                 hnd = eng_texture_slot(a->location, a->offset, a->format, a->w, a->h, a->levels, a->pitch, (int)a->cube,
+                                        a->remap, a->depth);
+             s_tk_ua += eng_tk() - ta0;
+@@ -5865,6 +6069,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+         const int compressed = base_fmt == RSX_TEX_FMT_DXT1 ||
+                                base_fmt == RSX_TEX_FMT_DXT23 ||
+                                base_fmt == RSX_TEX_FMT_DXT45;
++        if (!compressed && t.location == RSX_LOCATION_MAIN) {   /* journey360: J360_GPU_COPIES */
++            const u32 gv = eng_gpu_copy_view(&t, target_slots, n_targets);
++            if (gv) { textures[u] = gv; continue; }
++        }
+         for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
+             if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
+                 g.surfaces[i].offset != t.offset)
+@@ -7342,6 +7550,24 @@ static void eng_present(u32 buffer_id)
+                     eng_tex_idle_frames(), g.frames, low, free_mb == ~0u ? 0u : free_mb, g.n_textures, s_tex_aged,
+                     s_tex_low, s_tex_emergency);
+     }
++    {   /* journey360: J360_TEX_REPORT=<frames>: the texture cache's size every that many frames (each texture's guest
++         * span, an estimate of its image; with images given back, only those holding one) */
++        static int every = -1;
++        if (every < 0) { const char* e = getenv("J360_TEX_REPORT"); every = e && *e ? atoi(e) : 0; }
++        if (every > 0 && g.frames % (u32)every == 0u) {
++            unsigned long long all = 0, recent = 0;
++            u32 n = 0, nrecent = 0;
++            for (u32 i = 0; i < g.n_textures; i++) {
++                const eng_texture* t = &g.textures[i];
++                if (!t->handle) continue;
++                const unsigned long long b = t->span ? t->span : (unsigned long long)t->pitch * t->height;
++                all += b; n++;
++                if (g.frames - t->last_frame <= 30u) { recent += b; nrecent++; }
++            }
++            fprintf(stderr, "[rsx engine] frame %u: %u textures with images, %.1f MB; bound in the last 30 frames %u, "
++                            "%.1f MB\n", g.frames, n, (double)all / 1048576.0, nrecent, (double)recent / 1048576.0);
++        }
++    }
+ }
+ 
+ static void sink_flip(void* user, const rsx_dispatch* r, u32 arg)
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 336d92b9..12c037d1 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -425,6 +425,10 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
+  * out with the same pitch take part; anything else is left alone. */
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
++/* journey360 (J360_GPU_COPIES): a transfer of a drawn colour surface or depth into main memory kept on the GPU, its
++ * destination sampled from the source thereafter; 1 when kept (the caller then copies nothing). */
++int rsx_draw_engine_gpu_copy(u32 src_location, u32 src_offset, u32 src_pitch, u32 sw, u32 sh,
++                             u32 dst_location, u32 dst_offset, u32 dst_pitch, u32 dw, u32 dh);
+ 
+ /* --- test hooks ---------------------------------------------------------- */
+ 
+diff --git a/libs/video/rsx_hlsl_xenos.c b/libs/video/rsx_hlsl_xenos.c
+index 55a3fa36..5f2065a5 100644
+--- a/libs/video/rsx_hlsl_xenos.c
++++ b/libs/video/rsx_hlsl_xenos.c
+@@ -270,6 +270,23 @@ static char* xs_gather_constants(const char* h, u16* map, u32 map_max, u32* map_
+     u32 n = 0;
+     short slot[520];
+     for (int i = 0; i < 520; i++) slot[i] = -1;
++    /* journey360: relative reads, the vertex decompiler's vp_c[(B + a0.x) & 511u] (Journey's light tables): one window
++     * of slots from the lowest base to 64 past the highest (at most to 512), gathered first so it is contiguous in
++     * vp_k, each read at vp_k[a0.x + (B - lo)] (xsc: movas and c[a0 + n], xenos-toolchain docs/xsc.md). RSX's wrap at
++     * 512 is not kept: an index past the window reads what follows it. */
++    unsigned rel_lo = 512, rel_hi = 0;
++    for (const char* m = strstr(h, "vp_c[("); m; m = strstr(m + 6, "vp_c[(")) {
++        unsigned base = 0; char reg = 0, comp = 0; int used = 0;
++        if (sscanf(m, "vp_c[(%uu + a%c.%c) & 511u]%n", &base, &reg, &comp, &used) == 3 && used > 0 && base < 512) {
++            if (base < rel_lo) rel_lo = base;
++            if (base > rel_hi) rel_hi = base;
++        }
++    }
++    if (rel_lo < 512) {
++        const unsigned end = rel_hi + 64u < 512u ? rel_hi + 64u : 512u;
++        if (end - rel_lo > map_max) { xs_why(why, why_size, "a relative window past Xenos's constants"); return NULL; }
++        for (unsigned c = rel_lo; c < end; c++) { slot[c] = (short)n; map[n++] = (u16)c; }
++    }
+     for (const char* p = h; *p;) {
+         const char* m = strstr(p, "vp_c[");
+         if (!m) { xs_puts(&b, p); break; }
+@@ -282,6 +299,16 @@ static char* xs_gather_constants(const char* h, u16* map, u32 map_max, u32* map_
+             continue;
+         }
+         const char* q = m + 5;
++        if (*q == '(') {   /* journey360: a relative read, in the window gathered above */
++            unsigned base = 0; char reg = 0, comp = 0; int used = 0;
++            if (sscanf(m, "vp_c[(%uu + a%c.%c) & 511u]%n", &base, &reg, &comp, &used) != 3 || used <= 0 ||
++                base >= 512 || slot[base] < 0 || (reg != '0' && reg != '1') || !strchr("xyzw", comp)) {
++                free(b.p); xs_why(why, why_size, "relative constant addressing in another form"); return NULL;
++            }
++            xs_printf(&b, "vp_k[a%c.%c + %d]", reg, comp, slot[base]);
++            p = m + used;
++            continue;
++        }
+         if (!isdigit((unsigned char)*q)) {
+             free(b.p); xs_why(why, why_size, "relative constant addressing (vp_c[a0 + n])"); return NULL;
+         }
+@@ -308,18 +335,216 @@ static char* xs_gather_constants(const char* h, u16* map, u32 map_max, u32* map_
+     return o.p;
+ }
+ 
++/* ---- 0. journey360: the vertex decompiler's branch state machine, structured --------------------------------------
++ * A branching vertex program comes as blocks, "if (_pc == N) { ... _pc = <next>; }", inside a loop of 16384 passes
++ * (rsx_vp_decompiler.c). xsc refuses it: the _pc selects are integer selects, and the loop's count is past its 255.
++ * Programs whose blocks branch only forward past a run of blocks, or back to their own start, are written out again
++ * as ifs and loops: a block that loops on itself as do { } while (C), and a skip over one such block whose condition
++ * is the loop's own negated as while (C) { } (Journey's light loops: for i < count over a table at a0). Anything else
++ * (calls, returns, other jumps) is left as it was, for xost to refuse as before. */
++typedef struct { int id; const char* body; size_t body_n; int kind; char cond[64]; int t, f; } xs_blk;
++enum { XS_GOTO, XS_COND, XS_END };
++enum { XS_MAX_BLK = 64 };
++
++static int xs_parse_cond(const char* c, char* x, size_t xn, char* op)
++{   /* "(cc[0].x == 0.0)" -> x "cc[0].x", op "==" */
++    char a[32], o[3];
++    if (sscanf(c, "(%31s %2s 0.0)", a, o) != 2) return 0;
++    snprintf(x, xn, "%s", a);
++    snprintf(op, 3, "%s", o);
++    return 1;
++}
++static int xs_cond_negates(const char* c1, const char* c2)
++{
++    char x1[32], x2[32], o1[3], o2[3];
++    if (!xs_parse_cond(c1, x1, sizeof x1, o1) || !xs_parse_cond(c2, x2, sizeof x2, o2) || strcmp(x1, x2)) return 0;
++    static const char* const pairs[6][2] = { { "==", "!=" }, { "!=", "==" }, { "<", ">=" }, { ">=", "<" },
++                                             { ">", "<=" }, { "<=", ">" } };
++    for (int i = 0; i < 6; i++)
++        if (!strcmp(o1, pairs[i][0]) && !strcmp(o2, pairs[i][1])) return 1;
++    return 0;
++}
++static int xs_blk_at(const xs_blk* b, int n, int id)
++{
++    for (int i = 0; i < n; i++) if (b[i].id == id) return i;
++    return -1;
++}
++/* Blocks [i, stop) out as structured code; 0 where a branch leaves the shapes above. */
++static int xs_emit_blocks(xs_buf* o, const xs_blk* b, int n, int i, int stop, int depth)
++{
++    if (depth > 8) return 0;
++    while (i < stop) {
++        const xs_blk* k = &b[i];
++        const int next = i + 1 < n ? b[i + 1].id : -1;
++        /* every target inside [i, stop] or the end */
++        if (k->kind == XS_COND) {
++            const int ti = xs_blk_at(b, n, k->t), fi = xs_blk_at(b, n, k->f);
++            if (ti < 0 || fi < 0 || ti < i || fi < i || ti > stop || fi > stop) return 0;
++        }
++        if (k->kind == XS_COND && k->t == k->id && k->f == next) {          /* a block looping on itself */
++            xs_printf(o, "    do {\n");
++            xs_put(o, k->body, k->body_n);
++            xs_printf(o, "    } while (%s);\n", k->cond);
++            i++;
++            continue;
++        }
++        xs_put(o, k->body, k->body_n);
++        if (k->kind == XS_END) { if (i != n - 1) return 0; i++; continue; }
++        if (k->kind == XS_GOTO) { if (k->t != next) return 0; i++; continue; }
++        if (k->t == next && k->f == next) { i++; continue; }
++        int skip_to, inner_neg;
++        if (k->f == next && k->t != next) { skip_to = k->t; inner_neg = 1; }        /* C: past the run */
++        else if (k->t == next && k->f != next) { skip_to = k->f; inner_neg = 0; }   /* !C: past the run */
++        else return 0;
++        const int si = xs_blk_at(b, n, skip_to);
++        if (si <= i + 1 || si > stop) return 0;
++        const xs_blk* l = &b[i + 1];
++        if (si == i + 2 && l->kind == XS_COND && l->t == l->id && l->f == skip_to && inner_neg &&
++            xs_cond_negates(k->cond, l->cond)) {                              /* while (C) { } */
++            xs_printf(o, "    while (%s) {\n", l->cond);
++            xs_put(o, l->body, l->body_n);
++            xs_printf(o, "    }\n");
++        } else {
++            xs_printf(o, inner_neg ? "    if (!%s) {\n" : "    if (%s) {\n", k->cond);
++            if (!xs_emit_blocks(o, b, n, i + 1, si, depth + 1)) return 0;
++            xs_printf(o, "    }\n");
++        }
++        i = si;
++    }
++    return 1;
++}
++static char* xs_structure_flow(const char* h)
++{
++    static const char head[] = "    int _pc = 0; int _cs[8]; int _csp = 0;\n"
++                               "    [loop] for (int _it = 0; _it < 16384 && _pc >= 0; _it++) {\n";
++    const char* at = strstr(h, head);
++    if (!at) return NULL;
++    xs_blk b[XS_MAX_BLK];
++    int n = 0;
++    const char* p = at + sizeof head - 1;
++    for (;;) {
++        int id = 0, used = 0;
++        if (sscanf(p, "    if (_pc == %d) {\n%n", &id, &used) != 1 || used <= 0) break;
++        if (n >= XS_MAX_BLK) return NULL;
++        const char* body = p + used;
++        /* the block's last line: "        _pc = ...;\n" then "    }\n" */
++        const char* e = body;
++        const char* term = NULL;
++        for (const char* q = body; (q = strstr(q, "\n    }\n")); q++) {
++            const char* ls = q;
++            while (ls > body && ls[-1] != '\n') ls--;
++            if (!strncmp(ls, "        _pc = ", 14)) { term = ls; e = q + 7; break; }
++            if (!strncmp(ls, "        if (", 12) && strstr(ls, "_cs[") && strstr(ls, "_cs[") < q) return NULL;   /* calls */
++        }
++        if (!term) return NULL;
++        xs_blk* k = &b[n++];
++        k->id = id; k->body = body; k->body_n = (size_t)(term - body);
++        k->cond[0] = 0; k->t = k->f = -1;
++        int t = 0, f = 0, u2 = 0;
++        char cbuf[64];
++        if (sscanf(term, "        _pc = %d;%n", &t, &u2) == 1 && u2 > 0) {
++            k->kind = t < 0 ? XS_END : XS_GOTO; k->t = t;
++        } else if (sscanf(term, "        _pc = (%63[^)]) ? %d : %d;", cbuf, &t, &f) == 3) {
++            k->kind = XS_COND; k->t = t; k->f = f;
++            snprintf(k->cond, sizeof k->cond, "(%s)", cbuf);
++        } else if (!strncmp(term, "        _pc = true ? ", 21) && sscanf(term + 21, "%d", &t) == 1) {
++            k->kind = XS_GOTO; k->t = t;
++        } else if (!strncmp(term, "        _pc = false ? ", 22) && sscanf(term + 22, "%d : %d", &f, &t) == 2) {
++            k->kind = XS_GOTO; k->t = t;
++        } else {
++            return NULL;
++        }
++        p = e;
++    }
++    if (!n || strncmp(p, "    }\n", 6)) return NULL;   /* the state machine's loop closes */
++    xs_buf o = { 0 };
++    xs_put(&o, h, (size_t)(at - h));
++    xs_puts(&o, "    /* journey360: blocks structured (rsx_hlsl_xenos.c xs_structure_flow) */\n");
++    if (!xs_emit_blocks(&o, b, n, 0, n, 0)) { free(o.p); return NULL; }
++    xs_puts(&o, p + 6);
++    if (o.bad) { free(o.p); return NULL; }
++    return o.p;
++}
++
++/* ---- 0b. journey360: 1/w without gl_FragCoord.w -----------------------------------------------------------------
++ * A perspective-corrected texcoord read is tc * (1/w), the fragment's 1/w taken from SV_POSITION.w (gl_FragCoord.w).
++ * Xenos's pixel parameters hold no z or w, and xost refuses it. Every vertex program passes its clip w on as one more
++ * interpolator (TEXCOORD10, after the decompiler's t0-t9): interpolated perspective-correct, w comes out as
++ * 1/gl_FragCoord.w exactly, so the fragment's 1/w is 1.0 / input._rsx_w.x. */
++static char* xs_insert_before_struct_end(const char* h, const char* strct, const char* member)
++{
++    const char* s = strstr(h, strct);
++    if (!s) return NULL;
++    const char* e = strstr(s, "};");
++    if (!e) return NULL;
++    xs_buf o = { 0 };
++    xs_put(&o, h, (size_t)(e - h));
++    xs_puts(&o, member);
++    xs_puts(&o, e);
++    if (o.bad) { free(o.p); return NULL; }
++    return o.p;
++}
++static char* xs_pass_w(const char* h, int stage)
++{
++    if (stage == RSX_SHADER_STAGE_VERTEX) {
++        static const char pos[] = "    Out.pos = float4(_p.xyz * vp_posscale.xyz + _p.w * vp_posoffset.xyz, _p.w);\n";
++        const char* at = strstr(h, pos);
++        if (!at || !strstr(h, "struct VSOutput {")) return NULL;
++        char* s = xs_insert_before_struct_end(h, "struct VSOutput {", "    float4 _rsx_w:TEXCOORD10;\n");
++        if (!s) return NULL;
++        at = strstr(s, pos);
++        xs_buf o = { 0 };
++        xs_put(&o, s, (size_t)(at - s) + sizeof pos - 1);
++        xs_puts(&o, "    Out._rsx_w = _p.wwww;\n");
++        xs_puts(&o, at + sizeof pos - 1);
++        free(s);
++        if (o.bad) { free(o.p); return NULL; }
++        return o.p;
++    }
++    static const char use[] = "_rsx_inv_w(input.position)";
++    if (!strstr(h, use) || !strstr(h, "struct PSInput {")) return NULL;
++    /* the vertex side declares t8 and t9 before it: the same members here keep glslang's locations, given in
++     * declaration order, equal on both sides (on the PC; Xenos links by semantic) */
++    char member[160];
++    snprintf(member, sizeof member, "%s%s    float4 _rsx_w : TEXCOORD10;\n",
++             strstr(h, "TEXCOORD8") ? "" : "    float4 _rsx_t8 : TEXCOORD8;\n",
++             strstr(h, "TEXCOORD9") ? "" : "    float4 _rsx_t9 : TEXCOORD9;\n");
++    char* s = xs_insert_before_struct_end(h, "struct PSInput {", member);
++    if (!s) return NULL;
++    static const char to[] = "(1.0 / input._rsx_w.x)";
++    xs_buf o = { 0 };
++    for (const char* p = s; *p;) {
++        const char* m = strstr(p, use);
++        if (!m) { xs_puts(&o, p); break; }
++        xs_put(&o, p, (size_t)(m - p));
++        xs_puts(&o, to);
++        p = m + sizeof use - 1;
++    }
++    free(s);
++    if (o.bad) { free(o.p); return NULL; }
++    return o.p;
++}
++
+ char* rsx_hlsl_xenos(const char* hlsl, int stage, u16* vp_map, u32 vp_map_max, u32* vp_map_count,
+                      char* why, u32 why_size)
+ {
+     if (vp_map_count) *vp_map_count = 0;
+     if (!hlsl) return NULL;
++    /* journey360: 0 and 0b above, before the rest */
++    char* pre = xs_pass_w(hlsl, stage);
++    if (stage == RSX_SHADER_STAGE_VERTEX) {
++        char* fl = xs_structure_flow(pre ? pre : hlsl);
++        if (fl) { free(pre); pre = fl; }
++    }
++    if (pre) hlsl = pre;
+     char* cur = NULL;
+     if (stage == RSX_SHADER_STAGE_FRAGMENT) {
+         cur = xs_combine_samplers(hlsl, why, why_size);
+-        if (!cur) return NULL;
++        if (!cur) { free(pre); return NULL; }
+     }
+     char* s = xs_scalarize(cur ? cur : hlsl, why, why_size);
+     free(cur);
++    free(pre);
+     if (!s) return NULL;
+     /* 4. The vertex decompiler's RSX multiply, (a == 0 || b == 0) ? 0 : a * b: xost makes the || a branch, which
+      * turns its optimiser off for the whole shader, and lowers the select as f + (t - f) * c, so 0 * inf is NaN
 diff --git a/libs/video/rsx_shader_spirv.cpp b/libs/video/rsx_shader_spirv.cpp
 index 2a8cdfea..d443a1da 100644
 --- a/libs/video/rsx_shader_spirv.cpp
@@ -484,6 +1087,169 @@ index 2a8cdfea..d443a1da 100644
      const std::string tmp = path + suffix;
      FILE* f = fopen(tmp.c_str(), "wb");
      if (!f) return;
+diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
+index cbbac65c..607a8f42 100644
+--- a/libs/video/rsx_vulkan_backend.c
++++ b/libs/video/rsx_vulkan_backend.c
+@@ -45,7 +45,7 @@
+ #if defined(F360_XSDK)
+ #  define RSX_VK_SDL 0
+ #  define RSX_VK_DISPLAY 1
+-#elif defined(_WIN32)
++#elif defined(_WIN32) || defined(RSX_VK_HEADLESS)   /* journey360: RSX_VK_HEADLESS, Linux without SDL (the replay) */
+ #  define RSX_VK_SDL 0
+ #  define RSX_VK_DISPLAY 0
+ #else
+@@ -4241,14 +4241,15 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+  * B = 0 (the stencil byte), A = bits 23..16 (rsx_draw_engine.h, depth_as_color).
+  * The shader works in whole vectors and floats alone: xost has no bitwise operations and lowers no component taken
+  * out of a vector into arithmetic (vulkan4xenon:docs/ROADMAP.md, milestone 14 step 5). round(d * 0xFFFFFF) in float
+- * is within one of the exact value the store took in double; each byte is written as byte + 0.25, so a hardware
++ * is within one of the exact value the store took in double (journey360: clamped, as at depth 1 the float sum rounds
++ * to 2^24 and the far plane came out 0xFF0000); each byte is written as byte + 0.25, so a hardware
+  * that truncates to 8 bits stores it as one that rounds does. Xenos mode only: the present's shaders' bindings. */
+ static const char k_dc_fs[] =
+     "struct PSInput { float4 position : SV_POSITION; float4 tc0:TEXCOORD0; };\n"
+     "sampler2D rsx_c0 : register(s0);\n"
+     "float4 main(PSInput input) : SV_TARGET {\n"
+     "    float4 d = saturate(tex2D(rsx_c0, input.tc0.xy).xxxx);\n"
+-    "    float4 v = floor(d * 16777215.0 + 0.5);\n"
++    "    float4 v = min(floor(d * 16777215.0 + 0.5), 16777215.0);\n"   /* journey360: at d = 1 the sum rounds to 2^24 */
+     "    float4 hi = floor(v * 0.0000152587890625);\n"
+     "    float4 rest = v - hi * 65536.0;\n"
+     "    float4 mid = floor(rest * 0.00390625);\n"
+diff --git a/libs/video/tests/test_gcm_fifo_user_command.c b/libs/video/tests/test_gcm_fifo_user_command.c
+index cb5e741d..941e0301 100644
+--- a/libs/video/tests/test_gcm_fifo_user_command.c
++++ b/libs/video/tests/test_gcm_fifo_user_command.c
+@@ -45,6 +45,7 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_flip_stream.c b/libs/video/tests/test_gcm_flip_stream.c
+index 617a753e..65dcea05 100644
+--- a/libs/video/tests/test_gcm_flip_stream.c
++++ b/libs/video/tests/test_gcm_flip_stream.c
+@@ -82,6 +82,7 @@ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_flip_wrap.c b/libs/video/tests/test_gcm_flip_wrap.c
+index 07690913..71b07d22 100644
+--- a/libs/video/tests/test_gcm_flip_wrap.c
++++ b/libs/video/tests/test_gcm_flip_wrap.c
+@@ -48,6 +48,7 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_get_on_jump.c b/libs/video/tests/test_gcm_get_on_jump.c
+index c6dc61c4..4326bc31 100644
+--- a/libs/video/tests/test_gcm_get_on_jump.c
++++ b/libs/video/tests/test_gcm_get_on_jump.c
+@@ -60,6 +60,7 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_get_on_release.c b/libs/video/tests/test_gcm_get_on_release.c
+index 05c5a8c6..b78ec936 100644
+--- a/libs/video/tests/test_gcm_get_on_release.c
++++ b/libs/video/tests/test_gcm_get_on_release.c
+@@ -58,6 +58,7 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_legacy_state_filter.c b/libs/video/tests/test_gcm_legacy_state_filter.c
+index deebea12..8ceb0831 100644
+--- a/libs/video/tests/test_gcm_legacy_state_filter.c
++++ b/libs/video/tests/test_gcm_legacy_state_filter.c
+@@ -51,6 +51,7 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_nop_runs.c b/libs/video/tests/test_gcm_nop_runs.c
+index d55caff1..a4e53a73 100644
+--- a/libs/video/tests/test_gcm_nop_runs.c
++++ b/libs/video/tests/test_gcm_nop_runs.c
+@@ -55,6 +55,7 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_park_reuse.c b/libs/video/tests/test_gcm_park_reuse.c
+index 295b29eb..720fe18d 100644
+--- a/libs/video/tests/test_gcm_park_reuse.c
++++ b/libs/video/tests/test_gcm_park_reuse.c
+@@ -64,6 +64,7 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_resync_labels.c b/libs/video/tests/test_gcm_resync_labels.c
+index 192b6a62..0b5623a9 100644
+--- a/libs/video/tests/test_gcm_resync_labels.c
++++ b/libs/video/tests/test_gcm_resync_labels.c
+@@ -63,6 +63,7 @@ void rsx_draw_engine_set_display_buffer(u32 id, u32 location, u32 offset, u32 pi
+ { (void)id; (void)location; (void)offset; (void)pitch; (void)width; (void)height; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_gcm_walker_prof.c b/libs/video/tests/test_gcm_walker_prof.c
+index 98023f84..bd5f5bcc 100644
+--- a/libs/video/tests/test_gcm_walker_prof.c
++++ b/libs/video/tests/test_gcm_walker_prof.c
+@@ -66,6 +66,7 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/libs/video/tests/test_nv3089_engine_read.c b/libs/video/tests/test_nv3089_engine_read.c
+index 35daebb3..29084bed 100644
+--- a/libs/video/tests/test_nv3089_engine_read.c
++++ b/libs/video/tests/test_nv3089_engine_read.c
+@@ -55,6 +55,7 @@ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ /* guest_read is defined below: it plays the engine's part. */
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_gpu_copy(u32 sl, u32 so, u32 sp, u32 sw, u32 sh, u32 dl, u32 d, u32 dp, u32 dw, u32 dh) { (void)sl; (void)so; (void)sp; (void)sw; (void)sh; (void)dl; (void)d; (void)dp; (void)dw; (void)dh; return 0; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
 diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
 index 07df8216..46299950 100644
 --- a/runtime/ppu/ppu_fs.cpp

@@ -202,10 +202,30 @@ if(J360_SPU_EXACT_JOBS)
         endforeach()
     endforeach()
 endif()
+# journey360: J360_SPU_SATURATE_JOBS=<image dir>;...: those lifted images with the approximate float forms clamped to
+# +-FLT_MAX as the SPU saturates (rehost/j360_spu_saturate.h, force-included): x/0 then gives the largest float, not
+# inf and then NaN, at about the approximate forms' cost.
+set(J360_SPU_SATURATE_JOBS "" CACHE STRING "lifted SPU images built with saturating approximate floats")
+if(J360_SPU_SATURATE_JOBS AND NOT F360_SPU_EXACT_FLOAT)
+    foreach(_src ${F360_SPU_SOURCES})
+        foreach(_job ${J360_SPU_SATURATE_JOBS})
+            if(_src MATCHES "/${_job}/")
+                set_property(SOURCE ${_src} APPEND PROPERTY COMPILE_OPTIONS
+                             "-include" "${CMAKE_CURRENT_SOURCE_DIR}/rehost/j360_spu_saturate.h")
+                set_property(SOURCE ${_src} APPEND PROPERTY OBJECT_DEPENDS
+                             "${CMAKE_CURRENT_SOURCE_DIR}/rehost/j360_spu_saturate.h")
+                message(STATUS "saturating SPU floats: ${_src}")
+            endif()
+        endforeach()
+    endforeach()
+endif()
 
 # The re-hosted game: the core, the platform layer and its thunks, the reused scaffold files and the NID table.
 if(F360_PLATFORM STREQUAL "linux64")
-    set(F360_PLATFORM_SOURCES platform/rehost_linux64.c rehost/rehost_linux64.S)
+    # journey360: platform/capture_linux64.c, the draw engine for a capture (RSX_REPLAY_CAPTURE)
+    set(F360_PLATFORM_SOURCES platform/rehost_linux64.c platform/capture_linux64.c rehost/rehost_linux64.S)
+    set_source_files_properties(platform/capture_linux64.c PROPERTIES
+        INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/video;${PS3RECOMP_DIR}/include")
 else()
     set(F360_PLATFORM_SOURCES platform/rehost_xsdk.c platform/f360_watch.c rehost/rehost_xsdk.S)
 endif()

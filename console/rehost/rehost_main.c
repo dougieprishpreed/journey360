@@ -545,10 +545,20 @@ static void* heartbeat(void* arg)
 static void* frame_clock(void* arg)
 {
     (void)arg;
+    /* journey360: RSX_REPLAY_CAPTURE=<file>: the draw engine runs (on a backend that draws nothing) and each flip is
+     * presented as on the console, so the capture holds what the console's renderer would be given
+     * (platform/capture_linux64.c, tools/rsx_replay_vk.c). */
+    extern int j360_capture_start(void);
+    extern void rsx_draw_engine_present(void);
+    const int capture = j360_capture_start();
+    if (capture) fprintf(stderr, "[rehost] draw engine on for RSX_REPLAY_CAPTURE\n");
     for (;;) {
         cellGcmTickVBlank();
         cellGcmTickFlip();
-        if (cellGcm_take_flip_pending()) s_flips++;
+        if (cellGcm_take_flip_pending()) {
+            s_flips++;
+            if (capture) rsx_draw_engine_present();
+        }
         cellGcm_rsx_process_fifo();
         usleep(16000);
     }

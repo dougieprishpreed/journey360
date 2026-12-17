@@ -71,10 +71,12 @@ if [ "$PLATFORM" = xsdk ] && [ "${V4X_PROFILE:-0}" = 1 ]; then
 	V4X_LIB=/opt/journey360-xsdk/deps/vulkan4xenon/build-profile/libvulkan4xenon.a
 	echo "linking the profiling vulkan4xenon"
 fi
-# The Cloth chain's SPU images (binaries 0x581C80, 0x587C00, 0x58A300, 0x58D280, 0x594280) with the SPU's exact
-# float forms: with the approximate ones the scarf's cloth state went NaN ("Invalid sound volume nan for Cape-End_L"
-# every frame, test host runs 68-76; none with these exact, run 77). J360_SPU_EXACT_JOBS overrides the list (empty:
-# none).
+# The Cloth chain's SPU images (binaries 0x581C80, 0x587C00, 0x58A300, 0x58D280, 0x594280) with floats that saturate
+# as the SPU's do: with the plain approximate ones the scarf's cloth state went NaN ("Invalid sound volume nan for
+# Cape-End_L" every frame, test host runs 68-76; none with the exact forms, run 77). Round 6: the approximate forms
+# clamped to +-FLT_MAX (console/rehost/j360_spu_saturate.h) instead of the exact ones, 89k instructions for image
+# 0x58D280 against the exact forms' 191k (plain approximate: 86k). J360_SPU_SATURATE_JOBS overrides the list;
+# J360_SPU_EXACT_JOBS lists images for the exact forms (default none).
 J360_CLOTH_JOBS="jjob_00581C80;jjob_00587C00;jjob_0058A300;jjob_0058D280;jjob_00594280"
 # The sand particle jobs (binaries 0x5E2E00, image 44, and 0x5DCA00, image 41) the same way: each starts with the SPU's
 # divide idiom on a parameter that can be 0 (frest, fm, fnms, fma). The SPU saturates x/0 to its largest value; the
@@ -82,10 +84,11 @@ J360_CLOTH_JOBS="jjob_00581C80;jjob_00587C00;jjob_0058A300;jjob_0058D280;jjob_00
 # good. The SandTex job (0x5D3100) then bins them all into one cell, DMAs 4160 list entries into its 4096-entry buffer
 # over its own pointer table and stops on its assertion (test host runs 76-93; none with these exact, run 95).
 J360_SAND_JOBS="jjob_005E2E00;jjob_005DCA00"
-J360_EXACT_DEFAULT="$J360_CLOTH_JOBS;$J360_SAND_JOBS"
+J360_SATURATE_DEFAULT="$J360_CLOTH_JOBS;$J360_SAND_JOBS"
 cmake -S "$SRC/console" -B "$BUILD" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TC" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 	-DF360_V4X_LIB="$V4X_LIB" -DF360_SPU_PREF_CHECK="${F360_SPU_PREF_CHECK:-OFF}" -DF360_HOT_O3="${F360_HOT_O3:-OFF}" \
-	-DJ360_SPU_EXACT_JOBS="${J360_SPU_EXACT_JOBS-$J360_EXACT_DEFAULT}" >/dev/null || { echo "configure failed"; exit 1; }
+	-DJ360_SPU_EXACT_JOBS="${J360_SPU_EXACT_JOBS-}" -DJ360_SPU_SATURATE_JOBS="${J360_SPU_SATURATE_JOBS-$J360_SATURATE_DEFAULT}" \
+	>/dev/null || { echo "configure failed"; exit 1; }
 cmake --build "$BUILD" --target "$TARGET" -- -k 0 -j"${JOBS:-6}" 2>&1 | tee "$BUILD/build.log" | grep -E "error|FAILED|warning: implicit" | head -80 || true
 tail -1 "$BUILD/build.log"
 # The Xenon's VMX lacks AltiVec's integer multiplies and sums (vmule*/vmulo*/vmsum*/vsum*, vmhaddshs, vmladduhm) and
