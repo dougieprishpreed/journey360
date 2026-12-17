@@ -1,3 +1,29 @@
+diff --git a/include/ps3emu/thread_name.h b/include/ps3emu/thread_name.h
+index da9c5928..4393713f 100644
+--- a/include/ps3emu/thread_name.h
++++ b/include/ps3emu/thread_name.h
+@@ -39,6 +39,21 @@ static inline void ps3_thread_name(const char* fmt, ...)
+     w[i] = 0;
+     set_desc(GetCurrentThread(), w);
+ }
++#elif defined(__linux__)
++/* journey360 (round 8): the test host's threads by role (/proc/<pid>/task/<tid>/comm; 15 characters kept), for the
++ * per-thread CPU samples (work/wsl_threadcpu.sh). */
++#include <stdarg.h>
++#include <stdio.h>
++#include <sys/prctl.h>
++static inline void ps3_thread_name(const char* fmt, ...)
++{
++    char s[64];
++    va_list ap;
++    va_start(ap, fmt);
++    vsnprintf(s, sizeof s, fmt, ap);
++    va_end(ap);
++    prctl(PR_SET_NAME, s, 0, 0, 0);
++}
+ #else
+ static inline void ps3_thread_name(const char* fmt, ...) { (void)fmt; }
+ #endif
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
 index 6fd87706..2586e186 100644
 --- a/libs/input/cellPad.c
@@ -552,7 +578,7 @@ index 5944a4a7..e0ffb0d6 100644
  {
      const u32 cap = s_vs_src_bytes < sizeof s_vs_tmp ? A16(s_vs_src_bytes) : (u32)sizeof s_vs_tmp;
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index d2c8e021..d8b10d09 100644
+index d2c8e021..f858761c 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
 @@ -1908,16 +1908,25 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
@@ -582,7 +608,7 @@ index d2c8e021..d8b10d09 100644
          return;
      }
      const eng_surface* s = &g.surfaces[slot];
-@@ -2946,6 +2955,234 @@ static int eng_zdepth_to_guest(u32 slot)
+@@ -2946,6 +2955,323 @@ static int eng_zdepth_to_guest(u32 slot)
      return 1;
  }
  
@@ -722,6 +748,92 @@ index d2c8e021..d8b10d09 100644
 +                fresh ? "first copy" : "written over");
 +}
 +
++#if !defined(F360_XSDK)
++/* journey360 (round 8, test host only): what the SPU post-processing does to a frame. J360_SYNTH_COPY=1 fills each
++ * kept 1280-wide surface copy's main memory with a test image (gradients, thin lines, a disc, bright patches), as the
++ * readback would have: the SPU tasks then work on it as on the PS3. J360_POST_DUMP=<frame>,<dir> writes, at that
++ * frame's copy and before the refill, the copy's main memory (after Edge MLAA, in place) and the post task's output
++ * (J360_POST_OUT=<io offset>, default the copy's + 0x3C0000: 0x0D435F00 for 0x0D075F00, the texture pass 064 samples) as PPM files: compare with
++ * synth.ppm. */
++static void eng_synth_fill(u8* p, u32 pitch, u32 x0, u32 pw, u32 w, u32 h)
++{
++    for (u32 y = 0; y < h; y++) {
++        u8* row = p + (size_t)y * pitch - (size_t)x0 * 4u;
++        for (u32 x = x0; x < x0 + pw; x++) {
++            u32 r, g2, b;
++            if (y < 120) {                       /* bright patches on dark, for glow */
++                const u32 k = x / 160u;
++                const int on = ((x % 160u) > 40u && (x % 160u) < 120u && y > 30u && y < 90u);
++                r = on ? ((k & 1u) ? 255u : 250u) : 16u; g2 = on ? ((k & 2u) ? 255u : 200u) : 16u;
++                b = on ? ((k & 4u) ? 255u : 160u) : 16u;
++            } else if (x < w / 2u) {             /* smooth gradients, for banding and grain */
++                r = (x * 255u) / (w / 2u); g2 = ((y - 120u) * 255u) / (h - 120u); b = 96u;
++            } else {                             /* thin lines and a disc on black, for edges */
++                const int xx = (int)x - (int)(w * 3u / 4u), yy = (int)y - 420;
++                const int disc = xx * xx + yy * yy < 120 * 120;
++                const int line = ((x + y * 3u) % 97u) < 2u || ((x * 2u + 1000u - y) % 131u) < 1u;
++                r = g2 = b = disc ? 230u : line ? 255u : 0u;
++                if (disc) { r = 255u; g2 = 180u; b = 60u; }
++            }
++            u8* q = row + (size_t)x * 4u;
++            q[0] = 0xFF; q[1] = (u8)r; q[2] = (u8)g2; q[3] = (u8)b;   /* A8R8G8B8 in memory order */
++        }
++    }
++}
++static void eng_ppm_write(const char* path, const u8* p, u32 pitch, u32 w, u32 h)
++{
++    FILE* f = fopen(path, "wb");
++    if (!f) return;
++    fprintf(f, "P6\n%u %u\n255\n", w, h);
++    u8* line = (u8*)malloc((size_t)w * 3u);
++    for (u32 y = 0; y < h && line; y++) {
++        for (u32 x = 0; x < w; x++) memcpy(line + x * 3u, p + (size_t)y * pitch + x * 4u + 1u, 3);
++        fwrite(line, 1, (size_t)w * 3u, f);
++    }
++    free(line);
++    fclose(f);
++}
++static void eng_synth_copy(u32 dst_offset, u32 dst_pitch, u32 dw, u32 dh)
++{
++    static int on = -1, dump_frame = -1; static char dir[256]; static u32 out_off, done;   /* out: the copy + 0x3C0000 */
++    if (on < 0) {
++        const char* e = getenv("J360_SYNTH_COPY"); on = e && *e == '1';
++        const char* d = getenv("J360_POST_DUMP");
++        if (d && *d) { dump_frame = atoi(d); const char* c = strchr(d, ','); snprintf(dir, sizeof dir, "%s", c ? c + 1 : "."); }
++        const char* o = getenv("J360_POST_OUT"); if (o && *o) out_off = (u32)strtoul(o, NULL, 0);
++    }
++    /* Journey copies the 1280-wide scene in pieces (1024 + 256 columns): a piece that starts where the last one
++     * ended continues it */
++    static u32 last_off, last_w, last_x0;
++    if (!on || dh != 720u || dw > 1280u || dst_pitch < 1280u * 4u) return;
++    const u32 x0 = (last_w && dst_offset == last_off + last_w * 4u && last_x0 + last_w + dw <= 1280u) ? last_x0 + last_w : 0u;
++    last_off = dst_offset; last_w = dw; last_x0 = x0;
++    if (x0 == 0u && dw == 1280u) last_w = 0;
++    u8* p = (u8*)(uintptr_t)eng_guest_ptr_raw(RSX_LOCATION_MAIN, dst_offset, (dh - 1u) * dst_pitch + dw * 4u);
++    if (!p) return;
++    const u32 base = dst_offset - x0 * 4u;   /* the frame's first column */
++    const u32 piece_w = dw;
++    if (x0 == 0u && dump_frame >= 0 && !done && g.frames >= (u32)dump_frame) {
++        dw = 1280u;
++        out_off = out_off ? out_off : base + 0x003C0000u;
++        done = 1;
++        char path[400];
++        u8* synth = (u8*)malloc((size_t)dh * dst_pitch);
++        if (synth) { eng_synth_fill(synth, dst_pitch, 0u, dw, dw, dh);
++                     snprintf(path, sizeof path, "%s/synth.ppm", dir); eng_ppm_write(path, synth, dst_pitch, dw, dh);
++                     free(synth); }
++        snprintf(path, sizeof path, "%s/copy_after_mlaa.ppm", dir); eng_ppm_write(path, p, dst_pitch, dw, dh);
++        const u8* o = (const u8*)(uintptr_t)eng_guest_ptr_raw(RSX_LOCATION_MAIN, out_off, (dh - 1u) * dst_pitch + dw * 4u);
++        if (o) { snprintf(path, sizeof path, "%s/post_out.ppm", dir); eng_ppm_write(path, o, dst_pitch, dw, dh); }
++        fprintf(stderr, "[rsx engine] J360_POST_DUMP: frame %u, copy 0x%08X and output 0x%08X written to %s\n", g.frames,
++                dst_offset, out_off, dir);
++        dw = piece_w;
++    }
++    (void)base;
++    eng_synth_fill(p, dst_pitch, x0, dw, 1280u, dh);
++}
++#endif
++
 +int rsx_draw_engine_gpu_copy(u32 src_location, u32 src_offset, u32 src_pitch, u32 sw, u32 sh,
 +                             u32 dst_location, u32 dst_offset, u32 dst_pitch, u32 dw, u32 dh)
 +{
@@ -756,6 +868,9 @@ index d2c8e021..d8b10d09 100644
 +    r->src_location = zeta ? g.zdepths[slot].location : g.surfaces[slot].location;
 +    r->src_offset = zeta ? g.zdepths[slot].offset : g.surfaces[slot].offset;
 +    if (zeta) eng_gpu_copy_far_fill(dst_offset, dst_pitch, dw, dh, fresh);
++#if !defined(F360_XSDK)
++    else eng_synth_copy(dst_offset, dst_pitch, dw, dh);
++#endif
 +    static u32 logs;
 +    if (fresh && PS3_LOG_FIRST(logs, 16))
 +        fprintf(stderr, "[rsx engine] kept on the GPU: %s 0x%08X (%ux%u from %u:0x%08X) -> main 0x%08X %ux%u pitch %u\n",
@@ -817,7 +932,7 @@ index d2c8e021..d8b10d09 100644
  /* A depth write or clear through the current zeta, recorded with what the
   * guest-memory copy needs to lay it out. */
  static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
-@@ -5822,7 +6059,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -5822,7 +6148,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
              const unsigned long long ta0 = eng_tk();
              const eng_unit_again* a = ua_find(u, ureg, usz1);
              u32 hnd = 0;
@@ -828,7 +943,7 @@ index d2c8e021..d8b10d09 100644
                  hnd = eng_texture_slot(a->location, a->offset, a->format, a->w, a->h, a->levels, a->pitch, (int)a->cube,
                                         a->remap, a->depth);
              s_tk_ua += eng_tk() - ta0;
-@@ -5865,6 +6104,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -5865,6 +6193,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
          const int compressed = base_fmt == RSX_TEX_FMT_DXT1 ||
                                 base_fmt == RSX_TEX_FMT_DXT23 ||
                                 base_fmt == RSX_TEX_FMT_DXT45;
@@ -839,7 +954,7 @@ index d2c8e021..d8b10d09 100644
          for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
              if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
                  g.surfaces[i].offset != t.offset)
-@@ -6095,6 +6338,11 @@ static int pd_capturing(void)
+@@ -6095,6 +6427,11 @@ static int pd_capturing(void)
      if (s_pd.state == 1 && s_pd.after_s &&
          difftime(time(NULL), s_pd.start) >= (double)s_pd.after_s && pd_open_index())
          fprintf(s_pd.index, "from a draw of frame %u, %u s in\n", g.frames, s_pd.after_s);
@@ -851,7 +966,7 @@ index d2c8e021..d8b10d09 100644
      return s_pd.state == 2;
  }
  
-@@ -6453,7 +6701,7 @@ static void pd_present(u32 presented)
+@@ -6453,7 +6790,7 @@ static void pd_present(u32 presented)
  {
      st_present();   /* forever360 (hw32) */
      if (s_pd.state == 0) pd_capturing();
@@ -860,7 +975,7 @@ index d2c8e021..d8b10d09 100644
          if (pd_open_index())
              fprintf(s_pd.index, "frame %u (after a frame of %u guest draws)\n",
                      g.frames + 1, g.guest_draws);
-@@ -7342,6 +7590,24 @@ static void eng_present(u32 buffer_id)
+@@ -7342,6 +7679,24 @@ static void eng_present(u32 buffer_id)
                      eng_tex_idle_frames(), g.frames, low, free_mb == ~0u ? 0u : free_mb, g.n_textures, s_tex_aged,
                      s_tex_low, s_tex_emergency);
      }
@@ -1612,10 +1727,213 @@ index 07df8216..46299950 100644
      ps3_hle_register_ctx(0x9F951810u, "cellFsAioFinish", cellFsAioFinish);
      ps3_hle_register_ctx(0xC1C507E7u, "cellFsAioRead",   cellFsAioRead);
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index a95827ee..64fd26f7 100644
+index a95827ee..e9fa6833 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
-@@ -3598,8 +3598,11 @@ void spu_trace_pc(spu_context* ctx, uint32_t pc)
+@@ -22,6 +22,7 @@
+ #include "spu_coh_bitmap.h"    /* forever360 (hw55): spu_coh_line_reserved inline, for the lean channel path */
+ #include <stdint.h>
+ #include <stdatomic.h>
++#include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <setjmp.h>
+@@ -183,6 +184,73 @@ void (*g_spu_put_hook)(uint32_t ea, uint32_t size) = 0;
+ void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size) = 0;
+ uint32_t g_vm_wt_lo, g_vm_wt_hi;
+ 
++/* journey360 (round 8): spu_dma.h SPU_DMA_CENSUS. Images by id in a small table, bytes by 1 MB of the 4 GB space. */
++volatile int g_spu_dma_census = -1;
++#if !defined(F360_XSDK)   /* the PC and the test host (the console build has no room for its 1.5 MB) */
++enum { DC_IMAGES = 72 };
++static struct { int id; unsigned long long get[4096], put[4096], gn, pn, an, an_ea[4096]; } s_dc[DC_IMAGES];
++static unsigned long long s_dc_t0;
++static void spu_dma_census_top(char* line, size_t* o, size_t cap, unsigned long long* a, const char* tag)
++{
++    for (int k = 0; k < 5 && *o < cap - 40; k++) {
++        int best = -1; unsigned long long bb = 0;
++        for (int r = 0; r < 4096; r++) if (a[r] > bb) { bb = a[r]; best = r; }
++        if (best < 0) break;
++        *o += (size_t)snprintf(line + *o, cap - *o, " %s%03Xxxxxx %.2f", tag, best, a[best] / 1048576.0);
++        a[best] = 0;
++    }
++}
++static void spu_dma_census_report(void)
++{
++    for (int i = 0; i < DC_IMAGES; i++) {
++        if (!s_dc[i].gn && !s_dc[i].pn && !s_dc[i].an) continue;
++        char line[700]; size_t o = 0; unsigned long long tg = 0, tp = 0;
++        for (int r = 0; r < 4096; r++) { tg += s_dc[i].get[r]; tp += s_dc[i].put[r]; }
++        o += (size_t)snprintf(line + o, sizeof line - o, "[dma-census] img=%d GET %.2f MB in %llu, PUT %.2f MB in %llu, "
++                              "atomics %llu:", s_dc[i].id, tg / 1048576.0, s_dc[i].gn, tp / 1048576.0, s_dc[i].pn, s_dc[i].an);
++        spu_dma_census_top(line, &o, sizeof line, s_dc[i].get, "G");
++        spu_dma_census_top(line, &o, sizeof line, s_dc[i].put, "P");
++        for (int k = 0; k < 3 && o < sizeof line - 40; k++) {   /* the lines most polled, by 1 MB (count, not bytes) */
++            int best = -1; unsigned long long bb = 0;
++            for (int r = 0; r < 4096; r++) if (s_dc[i].an_ea[r] > bb) { bb = s_dc[i].an_ea[r]; best = r; }
++            if (best < 0) break;
++            o += (size_t)snprintf(line + o, sizeof line - o, " A%03Xxxxxx x%llu", best, bb);
++            s_dc[i].an_ea[best] = 0;
++        }
++        fprintf(stderr, "%s\n", line);
++        memset(s_dc[i].get, 0, sizeof s_dc[i].get); memset(s_dc[i].put, 0, sizeof s_dc[i].put);
++        memset(s_dc[i].an_ea, 0, sizeof s_dc[i].an_ea);
++        s_dc[i].gn = s_dc[i].pn = s_dc[i].an = 0;
++    }
++}
++void spu_dma_census_note(const spu_context* spu, int put, uint32_t ea, uint32_t size)
++{
++    spu_dma_census_note_id(spu->image_id, put, ea, size);
++}
++void spu_dma_census_note_id(int image_id, int put, uint32_t ea, uint32_t size)
++{
++    if (g_spu_dma_census < 0) { const char* e = getenv("J360_DMA_CENSUS"); g_spu_dma_census = e ? atoi(e) : 0; }
++    if (g_spu_dma_census <= 0) return;
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++    pthread_mutex_lock(&mu);
++    int i = 0;
++    while (i < DC_IMAGES && s_dc[i].id != image_id && (s_dc[i].gn || s_dc[i].pn || s_dc[i].an || s_dc[i].id)) i++;
++    if (i < DC_IMAGES) {
++        s_dc[i].id = image_id;
++        if (put >= 2) { s_dc[i].an++; s_dc[i].an_ea[ea >> 20]++; }
++        else if (put) { s_dc[i].put[ea >> 20] += size; s_dc[i].pn++; } else { s_dc[i].get[ea >> 20] += size; s_dc[i].gn++; }
++    }
++    extern unsigned long long ps3_ms_now(void);
++    const unsigned long long now = ps3_ms_now();
++    if (!s_dc_t0) s_dc_t0 = now;
++    if (now - s_dc_t0 >= (unsigned long long)g_spu_dma_census * 1000ull) { s_dc_t0 = now; spu_dma_census_report(); }
++    pthread_mutex_unlock(&mu);
++}
++#else
++void spu_dma_census_note(const spu_context* spu, int put, uint32_t ea, uint32_t size) { (void)spu; (void)put; (void)ea; (void)size; g_spu_dma_census = 0; }
++void spu_dma_census_note_id(int image_id, int put, uint32_t ea, uint32_t size) { (void)image_id; (void)put; (void)ea; (void)size; g_spu_dma_census = 0; }
++#endif
++
+ void spu_halt(spu_context* ctx)
+ {
+     /* Register/context dump at halt-asserts: the WWS job's parameter guard
+@@ -770,6 +838,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+                       cmd == MFC_PUTLLC_CMD ? "PUTLLC" : "PUTLLUC",
+                       ctx->image_id, (uint32_t)ctx->pc, ea);
+       } }
++    SPU_DMA_CENSUS(ctx, cmd == MFC_GETLLAR_CMD ? 2 : 3, ea, 128);
+     switch (cmd) {
+     case MFC_GETLLAR_CMD:
+         /* Lockstep tick: a guest GETLLAR..PUTLLC poll loop is intra-function
+@@ -1954,12 +2023,39 @@ static spu_lifted_fn spu_lifted_lookup_full(const spu_context* ctx, uint32_t lsa
+             if (f) {
+                 ((spu_context*)ctx)->reloc_delta = (int32_t)(ctx->resident_code[slot].lsa - canon);
+                 if (reloc) *reloc = 1;
++            } else {   /* journey360 (round 8): SPU_OVL_LOG=1 names relocatable entries the lift lacks (--extra-funcs) */
++                static int on = -1;
++                if (on < 0) { const char* e = getenv("SPU_OVL_LOG"); on = e && *e == '1'; }
++                static uint32_t seen[64]; static int seen_img[64]; static unsigned nseen;
++                const uint32_t c = lsa - ctx->resident_code[slot].lsa + canon;
++                const int img = ctx->resident_code[slot].image_id;
++                unsigned k = 0;
++                while (on && k < nseen && !(seen[k] == c && seen_img[k] == img)) k++;
++                if (on && k == nseen && nseen < 64) {
++                    seen[nseen] = c; seen_img[nseen++] = img;
++                    fprintf(stderr, "[spu-ovl-log] relocatable miss: image %d entry 0x%05X (placed at LS 0x%05X, pc 0x%05X)\n",
++                            img, c, ctx->resident_code[slot].lsa, lsa);
++                }
+             }
+             return (spu_lifted_fn)f;
+         }
+     spu_fn fn = NULL;
+     if (ctx->resident_task) fn = spu_lookup_memoized(lsa, ctx->resident_task);
+-    if (!fn && ctx->resident_ovl) fn = spu_lookup_memoized(lsa, ctx->resident_ovl);
++    if (!fn && ctx->resident_ovl) {
++        fn = spu_lookup_memoized(lsa, ctx->resident_ovl);
++        if (!fn && !spu_lookup_memoized(lsa, ctx->image_id)) {   /* journey360 (round 8): SPU_OVL_LOG=1, as above */
++            static int on = -1;
++            if (on < 0) { const char* e = getenv("SPU_OVL_LOG"); on = e && *e == '1'; }
++            static uint32_t seen[64]; static int seen_img[64]; static unsigned nseen;
++            unsigned k = 0;
++            while (on && k < nseen && !(seen[k] == lsa && seen_img[k] == ctx->resident_ovl)) k++;
++            if (on && k == nseen && nseen < 64) {
++                seen[nseen] = lsa; seen_img[nseen++] = ctx->resident_ovl;
++                fprintf(stderr, "[spu-ovl-log] overlay miss: image %d (on %d) entry 0x%05X\n", ctx->resident_ovl,
++                        ctx->image_id, lsa);
++            }
++        }
++    }
+     if (!fn) fn = spu_lookup_memoized(lsa, ctx->image_id);
+     return (spu_lifted_fn)fn;
+ }
+@@ -2414,6 +2510,21 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+         int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
+                              : (o->src_ea == ea);
+         if (hit) {
++            {   /* journey360 (round 8): SPU_OVL_LOG=1: where each registered code image lands (first 4 loads of each) */
++                static int on = -1;
++                if (on < 0) { const char* e = getenv("SPU_OVL_LOG"); on = e && *e == '1'; }
++                if (on) {
++                    static uint32_t seen_ea[256]; static uint8_t seen_n[256]; static unsigned nseen;
++                    unsigned k = 0;
++                    while (k < nseen && seen_ea[k] != ea) k++;
++                    if (k == nseen && nseen < 256) { seen_ea[nseen] = ea; seen_n[nseen++] = 0; }
++                    if (k < 256 && seen_n[k] < 4) {
++                        seen_n[k]++;
++                        fprintf(stderr, "[spu-ovl-log] img=%d GET ea=0x%08X -> LS 0x%05X size=0x%X: image %d (span 0x%X)\n",
++                                ctx->image_id, ea, lsa, size, o->image_id, o->span);
++                    }
++                }
++            }
+             if (o->span) {
+                 if (lsa + o->span > SPU_LS_SIZE) return;
+                 /* Verified code was lifted for one load address. */
+@@ -2465,6 +2576,39 @@ int spu_overlay_match_sig(const uint8_t hdr[16])
+     return 0;
+ }
+ 
++/* journey360 (round 8): Journey's sound engine runs on a WWS job manager (its policy module, image 118 there) that
++ * streams each Boomrang audio module into LS 0x4000 and branches to it. The modules are lifted (linked at 0x4000) and
++ * registered by their first 16 bytes (spu_overlay_register_sig), but the match above is keyed to another title's job
++ * manager (image 2) and its code-buffer word, so every module ran in the SPU interpreter (test host: millions of
++ * steps a frame). spu_wws_set_module_base(pm_image, base): before each indirect dispatch at or above <base> in that
++ * image, the 16 bytes at <base> name the resident module -- compared with this thread's last look first, so a module
++ * already matched costs two loads. Unknown bytes clear the overlay: the interpreter runs them, never another module's
++ * lift. */
++static int s_wws_pm_image;
++static uint32_t s_wws_base = 0x4000u;
++void spu_wws_set_module_base(int pm_image, uint32_t base)
++{
++    s_wws_base = base & 0x3FFF0u;
++    s_wws_pm_image = pm_image;
++}
++static SPU_TLS const spu_context* t_wws_ctx;
++static SPU_TLS uint64_t t_wws_sig[2];
++static void spu_wws_module_resident(spu_context* ctx)
++{
++    uint64_t w[2];
++    memcpy(w, &ctx->ls[s_wws_base], 16);
++    if (t_wws_ctx == ctx && w[0] == t_wws_sig[0] && w[1] == t_wws_sig[1]) return;
++    t_wws_ctx = ctx; t_wws_sig[0] = w[0]; t_wws_sig[1] = w[1];
++    const int img = spu_overlay_match_sig(&ctx->ls[s_wws_base]);
++    if (ctx->resident_ovl != img) {
++        ctx->resident_ovl = img;
++        static int _n = 0;
++        if (PS3_LOG_FIRST(_n, 16))
++            fprintf(stderr, "[spu-ovl] img=%d module at LS 0x%05X: %s %d (pc 0x%05X)\n", ctx->image_id, s_wws_base,
++                    img ? "overlay image" : "unknown, interpreted --", img, ctx->pc & SPU_LS_MASK);
++    }
++}
++
+ /* HLE of the taskset Policy Module's task-syscall entry (LS 0xA70). A SPURS task
+  * (e.g. the cri_mpv task, image 22) reads syscallAddr from its SpursTasksetContext
+  * (LS 0x27C4) and branches to it to perform a task syscall (EXIT/YIELD/WAIT/POLL).
+@@ -3050,6 +3194,9 @@ void spu_indirect_branch(spu_context* ctx)
+         if (!ti && !ctx->resident_task) ti = spu_taskset_task_image(ctx->pc);
+         if (ti) ctx->resident_task = ti;
+     }
++    /* journey360 (round 8): a WWS job manager whose modules all link at LS 0x4000 (spu_wws_set_module_base) */
++    if (ctx->image_id == s_wws_pm_image && s_wws_pm_image && ctx->pc >= s_wws_base && ctx->pc < 0x3E000u)
++        spu_wws_module_resident(ctx);
+     /* Use the same ownership order as the interpreter's rejoin probe. */
+     spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
+     /* The job returned through the link register we planted: it is finished.
+@@ -3598,8 +3745,11 @@ void spu_trace_pc(spu_context* ctx, uint32_t pc)
   * lean way's checks (mfc_lean_fits, mfc_lean_put); anything else, or anything those turn down, goes the long way as
   * before. DMA mode 1 only (spu_dma.h); F360_LEAN_CH=0: off.
   * ===========================================================================*/
@@ -1627,38 +1945,39 @@ index a95827ee..64fd26f7 100644
      int on = spu_dma_mode() >= 0;
      const char* e = getenv("F360_LEAN_CH");
      if (e && *e == '0') on = 0;
-@@ -3663,6 +3666,8 @@ static inline int spu_lean_lines_reserved(uint32_t ea, uint32_t size)
+@@ -3663,6 +3813,9 @@ static inline int spu_lean_lines_reserved(uint32_t ea, uint32_t size)
  /* mfc_lean_put's copy, after its check: a line reserved since loses its reservation, as the long way's */
  static inline void spu_lean_put_copy(spu_context* ctx, uint32_t lsa, uint32_t ea, uint32_t size)
  {
 +    spu_dma_smallput_log(ctx, "chan", 0x20, lsa, ea, size);
++    SPU_DMA_CENSUS(ctx, 1, ea, size);
 +    spu_dma_count_put(ctx, lsa, size);
      if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, size);   /* hw56 */
      memcpy(vm_base + ea, &ctx->ls[lsa], size);
      const uint32_t a0 = ea & ~127u, a1 = (ea + size - 1u) & ~127u;
-@@ -3710,7 +3715,7 @@ static int spu_lean_list(spu_context* ctx, mfc_engine* eng, uint32_t cmd, uint32
+@@ -3710,7 +3863,7 @@ static int spu_lean_list(spu_context* ctx, mfc_engine* eng, uint32_t cmd, uint32
          const uint32_t sz = spu_ls_read32(ctx, el) & 0x7FFFu, eal = spu_ls_read32(ctx, el + 4u);
          if (!sz) continue;
          const uint32_t tl = (d & ~15u) | (eal & 15u);
 -        if (kind == 1u) { memcpy(&ctx->ls[tl], vm_base + eal, sz); spu_lean_note_get(ctx, eal, tl, sz); }
-+        if (kind == 1u) { memcpy(&ctx->ls[tl], vm_base + eal, sz); spu_lean_note_get(ctx, eal, tl, sz); spu_dma_count_get(eal); }
++        if (kind == 1u) { memcpy(&ctx->ls[tl], vm_base + eal, sz); SPU_DMA_CENSUS(ctx, 0, eal, sz); spu_lean_note_get(ctx, eal, tl, sz); spu_dma_count_get(eal); }
          else spu_lean_put_copy(ctx, tl, eal, sz);
          d = (d & ~15u) + ((sz + 15u) & ~15u);
      }
-@@ -3774,7 +3779,7 @@ static int spu_lean_wrch(spu_context* ctx, uint32_t channel, uint32_t v)
+@@ -3774,7 +3927,7 @@ static int spu_lean_wrch(spu_context* ctx, uint32_t channel, uint32_t v)
          else if (!spu_lean_fresh(ctx, ea, lsa)) why = LD_REPEAT;
          done = why < 0;
          if (done) {
 -            if (kind == 1u) { memcpy(&ctx->ls[lsa], vm_base + ea, size); spu_lean_note_get(ctx, ea, lsa, size); }
-+            if (kind == 1u) { memcpy(&ctx->ls[lsa], vm_base + ea, size); spu_lean_note_get(ctx, ea, lsa, size); spu_dma_count_get(ea); }
++            if (kind == 1u) { memcpy(&ctx->ls[lsa], vm_base + ea, size); SPU_DMA_CENSUS(ctx, 0, ea, size); spu_lean_note_get(ctx, ea, lsa, size); spu_dma_count_get(ea); }
              else spu_lean_put_copy(ctx, lsa, ea, size);
              eng->tag_completed |= bit;
          }
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 6d1815d0..affb5a5c 100644
+index 6d1815d0..9aa17bc2 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
-@@ -180,6 +180,68 @@ static inline int mfc_is_fence(uint32_t cmd)
+@@ -180,6 +180,78 @@ static inline int mfc_is_fence(uint32_t cmd)
   * Execute a single DMA transfer between local store and main memory.
   * Returns 0 on success, -1 on error.
   */
@@ -1667,6 +1986,15 @@ index 6d1815d0..affb5a5c 100644
 +extern _Atomic unsigned long long g_spu_count_ea_gets, g_spu_count_flag_puts;
 +extern uint32_t g_spu_count_ea;   /* 0: off */
 +static inline void spu_dma_count_get(uint32_t ea) { if (g_spu_count_ea && ea == g_spu_count_ea) g_spu_count_ea_gets++; }
++/* journey360 (round 8): J360_DMA_CENSUS=<seconds>: every SPU image's GET and PUT bytes by 1 MB of guest memory, printed
++ * every that many seconds ("[dma-census]"), to tell which job or task reads and writes which buffer (test host only). */
++extern volatile int g_spu_dma_census;
++void spu_dma_census_note(const spu_context* spu, int put, uint32_t ea, uint32_t size);
++void spu_dma_census_note_id(int image_id, int put, uint32_t ea, uint32_t size);
++#define SPU_DMA_CENSUS_ID(id, put, ea, size) \
++    do { if (__builtin_expect(g_spu_dma_census, 0)) spu_dma_census_note_id((id), (put), (uint32_t)(ea), (uint32_t)(size)); } while (0)
++#define SPU_DMA_CENSUS(spu, put, ea, size) \
++    do { if (__builtin_expect(g_spu_dma_census, 0)) spu_dma_census_note((spu), (put), (uint32_t)(ea), (uint32_t)(size)); } while (0)
 +/* forever360: F360_WATCH_EA=<hex guest EA>: every SPU PUT covering it (hw13: who writes the textures the console's
 + * video memory never received). journey360: F360_WATCH_EA=<hex EA>:<hex length> watches a range (PUTs overlapping
 + * it), on the lean path as well as the long one. */
@@ -1698,6 +2026,7 @@ index 6d1815d0..affb5a5c 100644
 +                        spu->image_id, k, ea, size, nn, first);
 +        }
 +    }
++    SPU_DMA_CENSUS(spu, 1, ea, size);
 +    if (s_w && ea < s_wea + s_wlen && s_wea < ea + size && s_wn++ < 64) {
 +        const uint32_t at = s_wea > ea ? s_wea : ea;
 +        const uint8_t* q = &spu->ls[(lsa + (at - ea)) & SPU_LS_MASK];
@@ -1727,7 +2056,7 @@ index 6d1815d0..affb5a5c 100644
  static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                     uint32_t size, uint32_t cmd)
  {
-@@ -253,6 +315,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -253,6 +325,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                  fprintf(stderr, "[dma-range] %.0f B/s put, %.0f B/s get\n",
                          s_put * 1000.0 / (now - s_t0), s_get * 1000.0 / (now - s_t0));
                  s_put = s_get = 0; s_t0 = now; } } } }
@@ -1744,7 +2073,15 @@ index 6d1815d0..affb5a5c 100644
      /* Malformed transfers are REJECTED, as the hardware MFC does. The rules
       * are the ones the SDK's own dma.h asserts: a non-zero size, at most
       * 16 KB, a multiple of 16 once >= 16 bytes, and LSA/EA sharing 16-byte
-@@ -693,17 +765,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -610,6 +692,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+           } }
+         /* GET: main memory -> local store */
+         memcpy(ls_ptr, ea_ptr, size);
++        SPU_DMA_CENSUS(spu, 0, ea, size);
+         /* SPU_STACKEA_WATCH (b): scan the just-loaded payload for a 0xD00Cxxxx
+          * dword = the completion-word EA arriving in a job buffer. */
+         { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;
+@@ -693,17 +776,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
              extern void spu_lockline_unlock(void);
              extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
              spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
@@ -1763,7 +2100,15 @@ index 6d1815d0..affb5a5c 100644
              { extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);   /* forever360 (hw56) */
                if (g_spu_put_pre_hook) g_spu_put_pre_hook((uint32_t)ea, size); }
              uint32_t a0 = (uint32_t)ea & ~127u;
-@@ -1098,6 +1160,7 @@ static inline int mfc_lean_put(spu_context* spu, uint32_t lsa, uint32_t ea, uint
+@@ -1082,6 +1155,7 @@ static inline void mfc_lean_get_copy(spu_context* spu, uint32_t lsa, uint32_t ea
+ {
+     uint8_t* const ls_ptr = &spu->ls[lsa];
+     memcpy(ls_ptr, vm_base + ea, size);
++    SPU_DMA_CENSUS(spu, 0, ea, size);
+     spu_overlay_note_get(spu, ea, ls_ptr, size);
+ }
+ static inline void mfc_defer_flush(spu_context* spu)
+@@ -1098,6 +1172,7 @@ static inline int mfc_lean_put(spu_context* spu, uint32_t lsa, uint32_t ea, uint
          if (spu_coh_is_reserved(a)) return 0;
          if (a == a1) break;
      }
@@ -1771,7 +2116,7 @@ index 6d1815d0..affb5a5c 100644
      { extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);   /* forever360 (hw56) */
        if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, size); }
      memcpy(vm_base + ea, &spu->ls[lsa], size);
-@@ -1128,6 +1191,8 @@ static inline int mfc_lean_cmd(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+@@ -1128,6 +1203,8 @@ static inline int mfc_lean_cmd(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
          mfc->tag_completed |= bit;
          return 1;
      }
@@ -1780,7 +2125,7 @@ index 6d1815d0..affb5a5c 100644
      if (spu->dma_npend) mfc_defer_flush(spu);   /* the held GETs land first, in their order */
      if (kind == 1u) mfc_lean_get_copy(spu, lsa, ea, size);
      else if (!mfc_lean_put(spu, lsa, ea, size)) return 0;
-@@ -1456,7 +1521,13 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+@@ -1456,7 +1533,13 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
       * the repeats have also lasted SPU_DMA_REPEAT_SECS (default 30) of wall
       * time. Below that, back off 1 ms per repeat rather than spinning. */
      /* One thread-local object: every Darwin TLV access is a call, and this
@@ -1795,6 +2140,40 @@ index 6d1815d0..affb5a5c 100644
      { static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
  #define s_last_ea  t_rep.last_ea
  #define s_last_lsa t_rep.last_lsa
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index 6d63141f..0d16e4c3 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -376,7 +376,7 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa) {
+  * list tells the two causes apart: entries spread over a code body mean its
+  * lift isn't dispatched at all; a few hot entries inside an otherwise lifted
+  * body are function starts the lifter didn't find. Counts are unlocked. */
+-enum { IS_N = 64 };
++enum { IS_N = 512 };   /* journey360 (round 8): 64 filled up and later pages went uncounted */
+ static long s_is = -1;
+ static volatile long long s_is_tot;
+ static int s_is_img[IS_N]; static uint32_t s_is_page[IS_N]; static volatile long long s_is_cnt[IS_N];
+@@ -423,7 +423,19 @@ static void interp_stats_step(const spu_context* ctx)
+     if (!s_is_t0) { s_is_t0 = now; return; }
+     if (now - s_is_t0 < (unsigned long long)s_is * 1000ull) return;
+     fprintf(stderr, "[spu-interp] %.1fM steps/s over %lds\n", s_is_tot / 1e6 / (double)s_is, s_is);
+-    interp_stats_top("pages (steps)", s_is_img, s_is_page, s_is_cnt, 6);
++    {   /* journey360 (round 8): each image's total, then its pages */
++        int imgs[16]; long long tot[16]; int ni = 0;
++        for (int j = 0; j < IS_N; j++) {
++            if (s_is_cnt[j] <= 0) continue;
++            int k = 0;
++            while (k < ni && imgs[k] != s_is_img[j]) k++;
++            if (k == ni) { if (ni == 16) continue; imgs[ni] = s_is_img[j]; tot[ni++] = 0; }
++            tot[k] += s_is_cnt[j];
++        }
++        for (int k = 0; k < ni; k++)
++            fprintf(stderr, "  image 0x%08X: %lld steps\n", (uint32_t)imgs[k], tot[k]);
++    }
++    interp_stats_top("pages (steps)", s_is_img, s_is_page, s_is_cnt, 16);
+     interp_stats_top("entries (calls)", s_ie_img, s_ie_pc, s_ie_cnt, 8);
+     s_is_tot = 0; s_is_t0 = now;
+ }
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
 index d3a3686c..eb3a00b3 100644
 --- a/runtime/spu/spu_workload.c
@@ -1878,7 +2257,7 @@ index 09c982f9..2345acd6 100644
  spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint);
  
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9d215b86..500ce4c6 100644
+index 9d215b86..8c9ce53a 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -133,6 +133,42 @@ const uint8_t* spurs_job_ls_for_handle(uint32_t handle)
@@ -1924,7 +2303,7 @@ index 9d215b86..500ce4c6 100644
  
  /* Last outbound mailbox posted by a finished job (see below). */
  /* THREAD-LOCAL. A job's answer is read back by the completion event that
-@@ -240,10 +276,19 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+@@ -240,10 +276,20 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
          uint32_t sz  = (uint32_t)(e >> 32);
          uint32_t eal = (uint32_t)e;
          if (!sz || !eal) continue;
@@ -1944,11 +2323,20 @@ index 9d215b86..500ce4c6 100644
 +        if (p + span > SPU_LS_SIZE) break;
 +        cache_ls[i] = p + lead;
 +        memcpy(ls + p, vm_base + (eal - lead), span);
++        SPU_DMA_CENSUS_ID(image_id, 0, eal - lead, span);
 +        p += ALIGN1024(span);
      }
  
      /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
-@@ -270,6 +315,20 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+@@ -255,6 +301,7 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+         if (!sz || !eal) continue;
+         if (!io_ls || io_cur + sz > SPU_LS_SIZE) break;
+         memcpy(ls + io_cur, vm_base + eal, sz);
++        SPU_DMA_CENSUS_ID(image_id, 0, eal, sz);
+         io_cur  += (sz + 15u) & ~15u;
+         io_used += (sz + 15u) & ~15u;
+     }
+@@ -270,6 +317,20 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
          fprintf(stderr, "[spurs-job] job 0x%08X: WARNING regions reach 0x%X, "
                          "past the context at 0x%X\n", job_ea, p, ctx_ls);
      memcpy(ls + desc_ls, vm_base + job_ea, dsz);
@@ -1969,7 +2357,7 @@ index 9d215b86..500ce4c6 100644
  
      ls32(ls, ctx_ls + JC_IO_BUFFER, io_ls);
      for (int i = 0; i < 4; i++)
-@@ -288,14 +347,22 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+@@ -288,14 +349,22 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
       * 0x210, a trace-enable byte at 0x175. On hardware the kernel owns
       * 0x100-0x2FF; here the job is loaded at 0, so those reads returned the
       * job's own instruction words and it indexed per-SPU tables with an opcode
@@ -1999,7 +2387,7 @@ index 9d215b86..500ce4c6 100644
      }
      ls32(ls, ctx_ls + JC_SIZE_JOB_DESC,
           ((dsz == 64 ? 0u : (dsz / 128u) & 0xFu) << 28) | jm_iface);
-@@ -401,6 +468,15 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+@@ -401,6 +470,15 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
      ctxp->gpr[0]._u32[0] = 0x3FF00u;                   /* SPU_JOB_RETURN_LS */
      ctxp->gpr[3]._u32[0] = ctx_ls;                     /* CellSpursJobContext2* */
      ctxp->gpr[4]._u32[0] = desc_ls;                    /* CellSpursJob256*      */
@@ -2015,7 +2403,7 @@ index 9d215b86..500ce4c6 100644
  
      { static int _n = 0;
        if (PS3_LOG_FIRST(_n, 4))
-@@ -425,6 +501,53 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+@@ -425,6 +503,53 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
      ctxp->status = SPU_STATUS_RUNNING;   /* forever360 (hw68): a halt below is told apart from the job's return */
      spu_run_with_halt(entry, ctxp);
      s_job_asserted = (ctxp->status & SPU_STATUS_STOPPED_BY_HALT) && (ctxp->pc & 0x3FFFFu) != 0x3FF00u;
@@ -2104,6 +2492,32 @@ index 457a9480..7df3f025 100644
  }
  
  /* ---------------------------------------------------------------------------
+diff --git a/tools/build_spu_workloads.py b/tools/build_spu_workloads.py
+index b2518c4e..772ed0c9 100644
+--- a/tools/build_spu_workloads.py
++++ b/tools/build_spu_workloads.py
+@@ -111,6 +111,11 @@ def main():
+                     help="name of the emitted registration function")
+     ap.add_argument("--title", default="spu", help="label used in comments")
+     ap.add_argument("--lifter", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "spu_lifter.py"))
++    ap.add_argument("--reloc", action="append", default=[], metavar="IMAGE",
++                    help="Lift this image with spu_lifter --reloc (position-independent code the "
++                         "title copies to a different LS address at each load; register it with "
++                         "spu_overlay_register_region_reloc). Repeatable; a prefix ending in * "
++                         "matches every image that starts with it.")
+     ap.add_argument("--extra-funcs", action="append", default=[],
+                     metavar="IMAGE=ADDR[,ADDR...]",
+                     help="Extra function entry addresses for one image, passed "
+@@ -176,6 +181,9 @@ def main():
+                 print(f"[build_spu_workloads] {img}: extra entries {extra_funcs[img]}")
+             if args.merge_chunks:
+                 cmd += ["--merge-chunks"]
++            if any(img == r or (r.endswith("*") and img.startswith(r[:-1])) for r in args.reloc):
++                cmd += ["--reloc"]
++                print(f"[build_spu_workloads] {img}: position-independent lift (--reloc)")
+             print(f"[build_spu_workloads] LIFT {img}  (prefix {prefix})")
+             if subprocess.run(cmd).returncode != 0:
+                 sys.exit(f"[build_spu_workloads] lift FAILED for {img}")
 diff --git a/tools/spu_program_pipeline.py b/tools/spu_program_pipeline.py
 index 36cbc240..8e789fdd 100644
 --- a/tools/spu_program_pipeline.py

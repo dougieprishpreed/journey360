@@ -62,6 +62,11 @@ of the sound streams) are stored shortened, and the port finds them under those 
   crashed without them), and the motion blur gets a depth and reads its vectors as the PS3 does (every moving shot
   smeared sideways across the whole screen). The intro's shaders are built into `default.xex` too (79 programs).
   **Run 360convert again**: its module files changed.
+- Round 8: SPU work for the 360. About ten million SPU instructions a frame still ran in the slow interpreter
+  (job code the lift had missed, job code the game places at a different address each time, and the audio
+  modules); nearly all of it now runs as compiled code. The SPU anti-aliasing and edge-sharpening work, whose output
+  the 360's renderer no longer reads, is skipped, and the SPU job code is 11% smaller. The frame is drawn without
+  that anti-aliasing and sharpening for now.
 - Next: console test results, then whatever they show.
 
 ## Credits

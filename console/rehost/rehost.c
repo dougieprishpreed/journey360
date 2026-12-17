@@ -62,6 +62,55 @@ static uint32_t lis(int r, uint32_t v) { return 0x3C000000u | (uint32_t)r << 21 
 static uint32_t ori(int r, uint32_t v) { return 0x60000000u | (uint32_t)r << 21 | (uint32_t)r << 16 | (v & 0xFFFF); }
 
 /* Import stub (8 words, called with bl): keep the TOC save the real stub did, r0 = NID, jump to the HLE thunk. */
+/* journey360 (round 8): changes to the game's own code, each checked against the words it replaces.
+ *
+ * Two PPU workers feed SPU post-processing from the tonemapped scene, which the GPU copies into main memory each frame
+ * (pass 063's target, 0x09D00000, to io 0x0D075F00):
+ *  - EdgeMlaaPass (0x7A75C): Edge MLAA on 5 SPURS tasks (edgepost-mlaa-task), in place on the copy. 0x481D10 sets up
+ *    the frame's work, 0x481EA8 starts it, 0x481E5C waits for it.
+ *  - the Edge Post worker (0x7BA48): one stage (the SPU code at 0x5F9380, loaded at LS 0x5C00 after Edge/PostTask)
+ *    on 6 SPURS tasks, from the copy to io 0x0D435F00, the texture pass 064 blurs into the frame. It kicks the tasks
+ *    (0x7BC50-0x7BC80) and sleeps until all 6 report (0x7BC84-0x7BCE8).
+ * With J360_GPU_COPIES (the default) the copy stays on the GPU and pass 064 samples the scene itself, so both workers
+ * run their tasks on a stale buffer and their output is never shown: the test host's census (round 8) had them as the
+ * largest CPU consumers (the stage runs in the SPU interpreter: no lift is resident at 0x5C00). The kicks go; each
+ * worker still waits for the GPU's copy and writes the label the GPU waits on, so the two keep their order.
+ * J360_MLAA=1 / J360_EDGE_POST=1 keep the work. */
+typedef struct { uint32_t va, old, neu; } rh_word_patch;
+static void rh_apply_group(const char* what, const char* keep_env, const rh_word_patch* w, unsigned n)
+{
+    const char* gc = getenv("J360_GPU_COPIES");
+    const char* keep = getenv(keep_env);
+    if ((gc && *gc == '0') || (keep && *keep == '1')) {
+        fprintf(stderr, "[rehost] %s runs on its SPU tasks (%s)\n", what, (gc && *gc == '0') ? "J360_GPU_COPIES=0" : keep_env);
+        return;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t* h = (uint8_t*)(uintptr_t)rh_host_code(w[i].va);
+        if (!h || be32(h) != w[i].old) {
+            fprintf(stderr, "[rehost] game patch (%s) at 0x%08X: found 0x%08X, not 0x%08X -- none applied\n", what,
+                    w[i].va, h ? be32(h) : 0u, w[i].old);
+            return;
+        }
+    }
+    for (unsigned i = 0; i < n; i++) put32((uint8_t*)(uintptr_t)rh_host_code(w[i].va), w[i].neu);
+    fprintf(stderr, "[rehost] %s: SPU work skipped (%u words; the scene copy stays on the GPU; %s=1 keeps it)\n", what, n,
+            keep_env);
+}
+static void rh_game_patches(void)
+{
+    static const rh_word_patch k_mlaa[] = {
+        { 0x0007A858u, 0x484074B9u, 0x60000000u },   /* bl 0x481D10 (set up) -> nop */
+        { 0x0007A864u, 0x48407645u, 0x60000000u },   /* bl 0x481EA8 (start)  -> nop */
+        { 0x0007A870u, 0x484075EDu, 0x60000000u },   /* bl 0x481E5C (wait)   -> nop */
+    };
+    static const rh_word_patch k_post[] = {
+        { 0x0007BC50u, 0x3F600000u, 0x48000040u },   /* lis r27,0 (the kicks and the wait) -> b 0x7BC90 (the label) */
+    };
+    rh_apply_group("Edge MLAA", "J360_MLAA", k_mlaa, sizeof k_mlaa / sizeof k_mlaa[0]);
+    rh_apply_group("Edge Post", "J360_EDGE_POST", k_post, sizeof k_post / sizeof k_post[0]);
+}
+
 static void rh_patch_stub(uint32_t stub, uint32_t nid)
 {
     uint8_t* p = (uint8_t*)(uintptr_t)rh_host_code(stub);
@@ -562,6 +611,7 @@ int rh_load(const char* elf_path, const char* patch_path, rh_image* img)
     }
     if (plat) fprintf(stderr, "[rehost] platform rewrites: 0x%zX bytes of trampolines\n", plat);
     plat += rh_patch_probes(extra + plat, RH_PLATFORM_EXTRA - plat);
+    rh_game_patches();
     /* hw28 (forever360): the GCM command-buffer-full callback. cellGcmSetupContext gives the game's context a callback
      * descriptor naming a sentinel address that the PC's lifted dispatcher routes to hle_gcm_callback; here the game
      * calls it natively, and on the console that page is data. A stub after the platform rewrites does what an import

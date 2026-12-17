@@ -114,6 +114,10 @@ static const char* const k_f360_env_defaults[][2] = {
     /* spu_workload.c: every 10 s, each SPURS job image's count and time ("[jobprof] image=N n= total= avg="). hw08's
      * level ran at about a frame a second with the main thread in its chain walks (~180 jobs a second). */
     { "SPU_JOBPROF", "10" },
+    /* journey360 (round 8): spu_interp.c, every 60 s, the SPU instructions run interpreted, by image and LS page. On the
+     * test host ~10 M a frame ran there (job bodies the lift missed, relocatable bodies, the audio modules), ~250 ms a
+     * frame on the console; now ~0.05 M a second. It costs only interpreted steps, so it stays on to catch any left. */
+    { "SPU_INTERP_STATS", "60" },
     /* rsx_vulkan_backend.c vk_eb_*: up to 512 draws a submission, one render pass kept while draws go to the same
      * targets. hw11 drew each draw as its own pass, submission and wait (~4 ms each): the tutorial ran at 0.3 frames
      * a second and the movies at about 15. */

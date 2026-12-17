@@ -421,8 +421,53 @@ static void hle_rec_query(ppu_context* c) { ret(c, 0x100000); }
 /* cellVideoOutGetScreenSize: no 3D display (what a 2D TV answers). */
 static void hle_screen_size(ppu_context* c) { ret_s32(c, (int32_t)0x8002B22Du /* VALUE_IS_NOT_SET */); }
 
+/* journey360 (round 8): the sound engine's modules lifted, not interpreted. Journey's WWS job manager (the policy
+ * module at 0x6CD100, its SPU image id from work/spu_jobs/spu_jobs.c) streams one of five Boomrang module ELFs (mixers,
+ * samplers, dynamics, output) into LS 0x4000 and runs it. The five are lifted (work/spu_elf: the image ids below, from
+ * their fingerprints) but nothing made them resident, so all of the sound engine's DSP ran in the SPU interpreter.
+ * Each module is named by the first 16 bytes of its code (spu_overlay_register_sig), read here from the EBOOT in guest
+ * memory, and the runtime checks those bytes at LS 0x4000 before the job manager's dispatches there
+ * (spu_wws_set_module_base). J360_WWS_LIFTED=0 leaves them to the interpreter (A/B); J360_WWS_PM_IMAGE=<id> names
+ * another job-manager image. */
+static void j360_wws_modules_register(void)
+{
+    static const struct { uint32_t ea; int image_id; } k_mod[] = {
+        { 0x005FD880u, 482162079 }, { 0x00612580u, 314136942 }, { 0x00633F00u, 491447283 },
+        { 0x00651480u, 275871960 }, { 0x0066BB00u, 297691538 },
+    };
+    extern void spu_overlay_register_sig(const uint8_t sig[16], int image_id);
+    extern void spu_wws_set_module_base(int pm_image, uint32_t base);
+    const char* off = getenv("J360_WWS_LIFTED");
+    if (off && *off == '0') { fprintf(stderr, "[j360] WWS modules left to the SPU interpreter (J360_WWS_LIFTED=0)\n"); return; }
+    extern int j360_wws_pm_image_id;   /* work/spu_jobs/spu_jobs.c (tools/lift_spu_jobs.py) */
+    const char* pm = getenv("J360_WWS_PM_IMAGE");
+    const int pm_image = pm && *pm ? atoi(pm) : j360_wws_pm_image_id;
+    unsigned n = 0;
+    for (unsigned i = 0; i < sizeof k_mod / sizeof k_mod[0]; i++) {
+        const uint8_t* e = (const uint8_t*)(uintptr_t)k_mod[i].ea;
+        if (memcmp(e, "\x7F" "ELF", 4) != 0 || e[4] != 1 || e[5] != 2 || (e[18] << 8 | e[19]) != 0x17) {
+            fprintf(stderr, "[j360] WWS module 0x%08X: not an SPU ELF here\n", k_mod[i].ea);
+            continue;
+        }
+        const uint32_t phoff = (uint32_t)e[28] << 24 | (uint32_t)e[29] << 16 | (uint32_t)e[30] << 8 | e[31];
+        const uint8_t* ph = e + phoff;
+        const uint32_t p_off = (uint32_t)ph[4] << 24 | (uint32_t)ph[5] << 16 | (uint32_t)ph[6] << 8 | ph[7];
+        const uint32_t p_va = (uint32_t)ph[8] << 24 | (uint32_t)ph[9] << 16 | (uint32_t)ph[10] << 8 | ph[11];
+        if (p_va != 0x4000u) {
+            fprintf(stderr, "[j360] WWS module 0x%08X: loads at LS 0x%X, not 0x4000\n", k_mod[i].ea, p_va);
+            continue;
+        }
+        spu_overlay_register_sig(e + p_off, k_mod[i].image_id);
+        n++;
+    }
+    spu_wws_set_module_base(pm_image, 0x4000u);
+    fprintf(stderr, "[j360] %u WWS modules registered by their code's first 16 bytes (job manager: image %d)\n", n,
+            pm_image);
+}
+
 void j360_hle_register(void)
 {
+    j360_wws_modules_register();
     static const struct { uint32_t nid; const char* name; void (*fn)(ppu_context*); } k[] = {
         { 0x26090058u, "sys_prx_load_module", hle_prx_load_module },
         { 0x9F18429Du, "sys_prx_start_module", hle_prx_start_module },

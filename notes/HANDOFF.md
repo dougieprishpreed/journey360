@@ -4,6 +4,64 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
+## Round 8 (2026-12-17): SPU work for the console
+
+The test host can't time the 360, so this round went after the costs it can count: SPU code that still ran in the
+interpreter, SPU work whose results nothing reads, and lifted code size.
+
+- **Interpreted SPU code.** `SPU_INTERP_STATS=<s>` (deps/ps3recomp runtime/spu/spu_interp.c: steps by image and LS
+  page, per-image totals, entry points; on by default every 60 s, f360_defaults.h) showed ~6.5 M interpreted SPU
+  instructions a qemu-second at the title, ~10 M a frame: about 250 ms a frame on Xenon. Five causes:
+  1. tools/lift_spu_jobs.py took workload 0's job bodies (header 0x80, size, h2, -1) only with h2 0x90; 18 more
+     (h2 0x3C0, 0x1E8, 0x710, 0x1390, 0x16A8; up to 27 KB, such as 0x69D990) were never lifted. Any h2 now.
+  2. The policy module (jpm_00672F80) stacks bodies at varying LS addresses (0x673F10 at 0x2540 or 0x2570 behind
+     0x685410; 0x676710 and 0x676210 from 0x40B0). All 85 are lifted position-independent at canon 0x1400
+     (build_spu_workloads.py `--reloc IMAGE`, new: passes spu_lifter --reloc) and registered with
+     spu_overlay_register_region_reloc. Placed lifts missed there (interpreted) or ran a wrong function where an
+     offset matched one: test host run 123 branched to 0 and hung at flip 623.
+  3. The module enters a body at its header's third word minus 0x80 (+0x10 for h2 0x90, +0x690 for 0x673F10), not
+     at +0: each lift starts there, +0 kept as a root; 0x673F10's second entry +0x3F0 is listed (EXTRA_FUNCS).
+  4. The WWS job manager (jpm_006CD100) streams five Boomrang audio module ELFs into LS 0x4000. They were lifted but
+     never made resident: console/rehost/j360_hle.c registers them by their code's first 16 bytes
+     (spu_overlay_register_sig) and spu_channels.c's spu_wws_module_resident switches the resident overlay when the
+     module at 0x4000 changes (`J360_WWS_LIFTED=0`: off). The manager's interrupt handler 0xA2C (ps3recomp's own
+     --extra-funcs example) and its resume points 0xA68 and 0x32D0 are extra entries.
+  5. The Edge Post stage (below) is lifted too (jstg_005F9380, placed at 0x5C00).
+  After: ~0.05 M steps a qemu-second in run 125, under ~500 in run 129. Left: a few entries in one audio module
+  (image 314136942, from 0x17168; ~25 K steps a second), which the embedded-program lift (work/spu_elf) would need
+  as extra entries. `SPU_OVL_LOG=1` logs where each registered code image lands and every lookup that misses in a
+  relocatable or overlay image; `SPU_DUMP_OVL=<dir>,<lsa>` dumps code GET'd to an LS address.
+- **SPU work nothing reads** (console/rehost/rehost.c `rh_game_patches`, only with J360_GPU_COPIES): with the scene
+  copy kept on the GPU, pass 064 samples the scene surface, so Edge MLAA (worker 0x7A75C, 5 SPURS tasks) and the
+  Edge Post stage (worker 0x7BA48, 6 tasks, ~2 s a round on the test host, interpreted until this round) worked on
+  stale main memory for outputs no pass read. MLAA's set-up, start and wait calls are nops; the post worker branches
+  past its six kicks and its wait and still writes its label. `J360_MLAA=1` and `J360_EDGE_POST=1` run them. What
+  the post stage does was found with a test card (test host only: `J360_SYNTH_COPY=1` fills the kept copy's main
+  memory with patches, gradients, lines and a disc; `J360_POST_DUMP=<frame>,<dir>` writes the card, the copy after
+  MLAA and the stage's output): an edge sharpener, each edge's bright side brighter and its dark side darker (250 ->
+  255, 16 -> 0), +-1 in smooth areas. The frame lacks MLAA's smoothing and that sharpening; a GPU pass doing both
+  is open.
+- **Register promotion** (forever360 hw58's tools/promote_regs.py) through the new tools/xsdk/promote_jobs.sh: each
+  function compiled both ways with the console compiler and kept promoted only where its code is smaller. The 49 job
+  images: 5.94 -> 5.28 MB (-11%; SandTextureBlit image 38 -13%, image 30 -15%, image 8 -16%). Under the SPU ABI the
+  policy module hung (run 126: its stacked bodies issued zero-size DMAs); with --no-abi the job managers, the Edge
+  tasks and the audio modules saved under 1%, so they stay as lifted. Run promote_jobs.sh in WSL after
+  lift_spu_jobs.py (which now drops the stale .prepromote copies of what it lifts again).
+- Test host: from the title (flip 640) to START (740) round 7's run 114 took 680 s; run 127 380 s with MLAA and the
+  post stage still running. Run 127's replay (Xenos mode) matches round 7: the title (720), the intro's glittering
+  sand (960), the low sweep over the dune with its glints and soft shadows (1040).
+  Run 129 (this round's lifts, the candidate's settings: MLAA and the post stage skipped): 1046 flips in 1480 s, no
+  fault, no interpreter report in 24 minutes (each comes after 65,536 interpreted steps). Second entries in two more
+  bodies (image 111, body 0x685410, at canon 0x1CF0; image 113 at 0x23F0) still miss, rarely: EXTRA_FUNCS next time.
+- Staged: E:\Apps\journey360\default.xex, SHA-256 7942206C..., 33,906,688 bytes; the .prxb files and rehost.bin
+  are unchanged from round 7 (no need to run 360convert again).
+- Also: `J360_DMA_CENSUS=<s>` (test host: DMA bytes by job image and direction), test-host threads named by role
+  (thread_name.h, prctl), and the console's code is 33.8 MB (from 30.6): past the 32 MB a relative branch reaches,
+  so the linker stubs the few calls between the first and last ~180 KB.
+- For the console: frame rate in the intro and walking, `[jobprof]` every 10 s and `[spu-interp]` every 60 s (it
+  should stay near zero). Test-host shares of job time at the title: image 38 SandTextureBlit ~24%, image 5 cloth
+  ~11%, image 8 ~9%, image 30 ~7%: the candidates for native rewrites once the console's own times are in.
+
 ## Round 7 (2026-12-17): past the title
 
 The title animated but ignored START. Three faults lay between it and the intro; each would have stopped the
