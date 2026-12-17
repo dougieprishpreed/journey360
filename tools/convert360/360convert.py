@@ -4,10 +4,11 @@
 .pkg (a file open dialog; or drop the .pkg on 360convert.cmd) and finds its license (.rap) beside it, asking for it if
 it isn't there. Then it
   1. unpacks the .pkg (retail PS3 packages: AES-128-CTR),
-  2. derives the license key from the .rap and decrypts EBOOT.BIN and the two .sprx modules to ELF (NPDRM SELF),
-  3. scans the decrypted code for what the re-host patches (ps3recomp's ppu_loader.py and lift_prx.py, then
+  2. fits the textures to the 360's memory: the large ones lose their top mip level (pssg_fit.py),
+  3. derives the license key from the .rap and decrypts EBOOT.BIN and the two .sprx modules to ELF (NPDRM SELF),
+  4. scans the decrypted code for what the re-host patches (ps3recomp's ppu_loader.py and lift_prx.py, then
      rehost_scan.py): rehost.bin and a .prxb for each module,
-  4. writes it all into journey360\\: EBOOT.elf, rehost.bin, elfUAGold.prxb, HotLoadUAGold.prxb and disc\\PS3_GAME\\
+  5. writes it all into journey360\\: EBOOT.elf, rehost.bin, elfUAGold.prxb, HotLoadUAGold.prxb and disc\\PS3_GAME\\
      (the game's files; Guard.txt.edat gets its license key beside it, Guard.txt.edat.rifkey).
 default.xex comes from your own build (docs/BUILDING.md); 360convert does not touch it.
 
@@ -29,6 +30,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ps3crypto  # noqa: E402
+import pssg_fit  # noqa: E402
 
 # the helper scripts: beside this one in the 360convert folder (app/), in tools/ and deps/ps3recomp/tools in a checkout
 def helper(name):
@@ -146,7 +148,7 @@ def main():
     print("Package: %s\nLicense: %s\nOutput:  %s\n" % (pkg_path, rap_path, out), flush=True)
     log = open(os.path.join(base, "360convert.log"), "w", encoding="utf-8")
 
-    t0 = step("1/4 Unpacking the package")
+    t0 = step("1/5 Unpacking the package")
     game = os.path.join(out, "disc", "PS3_GAME")
     items = list(pkg.items())
     total = sum(s for _, _, s, d in items if not d)
@@ -172,7 +174,12 @@ def main():
         log.write("names past FATX's 42 characters, stored shortened: %s\n" % long_names)
         print("    %d names longer than the 360's file system takes stored shortened" % len(long_names))
 
-    t0 = step("2/4 Decrypting the game's code")
+    t0 = step("2/5 Fitting the textures to the 360's memory")
+    files, textures, saved = pssg_fit.fit_tree(os.path.join(game, "USRDIR", "Data"), log)
+    print("    %d textures in %d files, %.0f MB smaller, in %d s" % (textures, files, saved / 2**20, time.time() - t0),
+          flush=True)
+
+    t0 = step("3/5 Decrypting the game's code")
     elf_dir = os.path.join(work, "elf")
     os.makedirs(elf_dir, exist_ok=True)
     selfs = [("EBOOT.BIN", "EBOOT.elf")] + [(m + ".sprx", m + ".prx") for m in MODULES]
@@ -185,7 +192,7 @@ def main():
         open(edat + ".rifkey", "wb").write(rif)
     print("    done in %d s" % (time.time() - t0), flush=True)
 
-    t0 = step("3/4 Finding what the re-host patches")
+    t0 = step("4/5 Finding what the re-host patches")
     loader = os.path.join(work, "loader", "EBOOT")
     run(log, [helper("ppu_loader.py"), os.path.join(elf_dir, "EBOOT.elf"), "-o", loader])
     prx = os.path.join(work, "prx")
@@ -197,7 +204,7 @@ def main():
     run(log, [helper("rehost_scan.py"), os.path.join(elf_dir, "EBOOT.elf"), loader, prx, rehost])
     print("    done in %d s" % (time.time() - t0), flush=True)
 
-    t0 = step("4/4 Writing journey360")
+    t0 = step("5/5 Writing journey360")
     shutil.copyfile(os.path.join(elf_dir, "EBOOT.elf"), os.path.join(out, "EBOOT.elf"))
     for f in ["rehost.bin"] + [m + ".prxb" for m in MODULES]:
         shutil.copyfile(os.path.join(rehost, f), os.path.join(out, f))

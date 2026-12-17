@@ -4,6 +4,30 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
+## Round 5 (2026-12-17): textures fitted to the 360's memory
+
+Journey loads every wad at boot (all 101 files in Data/Wads; run 100's file log) and keeps their textures in RSX
+local memory. `F360_MEMMAP=1` (rehost_main.c, at the time limit: main memory and RSX local memory by 8 MB, the
+64 KB pages with data) at the title, run 100: 146 MB of main memory and 196 MB of RSX local memory with data, about
+342 MB of guest data. forever360's console (hw67) had 363 MB free after the renderer started, with an 8.5 MB XEX
+(ours: 29.7 MB), and its texture images (vulkan4xenon's copy of each texture, beside the game's) took what was left
+down to 21-30 MB free. Journey's data as shipped would not fit.
+
+- 360convert has a new step 2, `tools/convert360/pssg_fit.py`: every DXT1/3/5 texture whose larger side is at least
+  1024 loses its top mip level (width, height, mip count, the data block's size and every enclosing node's size
+  follow; the gzip header is kept). Menu, title, HUD, font and subtitle art, the nametags, symbols and logos, and the
+  Paintings wads (the story murals, AncestorPainting) keep their full size. 93 textures in 27 files: 57 MB less in
+  the wads, 4 MB in the particle atlas and 2 MB in each level's DuneColorShadow. Each changed file passes a
+  structure check (the same node count, the sizes consistent).
+- Run 101 (240 s on the fitted data, `J360_GAME_ROOT=` in run_rehost.sh picks another game root): loads as before,
+  645 flips (run 100: 642), and RSX local memory with data 196 -> 133 MB, main memory 146 -> 137 MB (270 MB of
+  guest data in all).
+- The staged E:\Apps\journey360 has the fitted files (the packaged 360convert run on the .pkg; only those 27 files
+  differ from round 4's stage); default.xex is round 4's.
+- Still to see on the console: the free memory the beat logs. The draw engine's low-memory rule (forever360 hw44/45)
+  releases idle textures below 44 MB free. If Journey still runs short, the next steps are textures with a larger
+  side of 512 (about 9 MB more) and the game's 74 MB heap block at 0x11000000 (fully written at the title).
+
 ## Round 4 (2026-12-17): the SandTex job's assertion
 
 Round 3's open item: job binary 0x5D3100 (image 38, the "SandTex" chain `0x1595B180`) stopped on `heqi` at 0x1D54.

@@ -591,6 +591,40 @@ static void report_memory_use(void)
         fprintf(stderr, "[rehost] memory %-36s 0x%08X: %u MB touched, high-water +0x%08X (%u MB)\n",
                 k_regions[i].what, k_regions[i].addr, used / 16, high, high >> 20);
     }
+    /* journey360: F360_MEMMAP=1: main memory and RSX local by 8 MB: the 64 KB pages with data, and of those the ones
+     * holding one 32-bit value throughout (a fill: a clear, a debug paint) with the commonest such values, for the
+     * console's memory budget. */
+    if (!getenv("F360_MEMMAP")) return;
+    static const uint32_t areas[] = { 0x00070000u, 0x1FF90000u, 0xC0000000u, 0x10000000u };
+    for (int r = 0; r < 2; r++) {
+        const uint32_t base = areas[2 * r], size = areas[2 * r + 1];
+        struct { uint32_t v, n; } fills[8] = { { 0, 0 } };
+        unsigned tot_used = 0, tot_fill = 0;
+        for (uint32_t b0 = 0; b0 < size; b0 += 0x800000u) {
+            unsigned used = 0, fill = 0;
+            for (uint32_t off = b0; off < b0 + 0x800000u && off < size; off += 0x10000) {
+                const uint32_t* p = (const uint32_t*)(uintptr_t)(base + off);
+                if (!page_readable(p)) continue;
+                const uint32_t v0 = p[0];
+                int nz = 0, uni = 1;
+                for (unsigned w = 0; w < 0x10000 / 4; w++) { if (p[w]) nz = 1; if (p[w] != v0) uni = 0; if (nz && !uni) break; }
+                if (!nz) continue;
+                used++;
+                if (uni) {
+                    fill++;
+                    int k = 0;
+                    for (; k < 8 && fills[k].n && fills[k].v != v0; k++) {}
+                    if (k < 8) { fills[k].v = v0; fills[k].n++; }
+                }
+            }
+            tot_used += used; tot_fill += fill;
+            if (used) fprintf(stderr, "[memmap] 0x%08X +%3u MB: %4u KB with data, %4u KB of them one value\n", base, b0 >> 20,
+                              used * 64, fill * 64);
+        }
+        fprintf(stderr, "[memmap] 0x%08X: %u MB with data, %u MB one value:", base, tot_used / 16, tot_fill / 16);
+        for (int k = 0; k < 8 && fills[k].n; k++) fprintf(stderr, " %08X x%u", fills[k].v, fills[k].n);
+        fprintf(stderr, "\n");
+    }
 }
 
 static void* watchdog(void* arg)

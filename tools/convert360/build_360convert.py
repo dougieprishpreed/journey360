@@ -6,7 +6,7 @@
       python/           the Python that runs this script, laid out as python.org's embeddable package (python.exe, its
                         DLLs, the standard library compiled into python3XY.zip, python3XY._pth; no Tcl/Tk)
       packages/         pycryptodome as pip installed it from PyPI (the PS3 package and SELF decryption)
-      app/              360convert.py, ps3crypto.py, rehost_scan.py and ps3recomp's ppu_loader.py, elf_parser.py and
+      app/              360convert.py, ps3crypto.py, pssg_fit.py, rehost_scan.py and ps3recomp's ppu_loader.py, elf_parser.py and
                         lift_prx.py
     work/convert360/release/360convert.zip   that folder, zipped
 
@@ -35,7 +35,8 @@ OUT = os.path.join(ROOT, 'work', 'convert360', 'release', '360convert')
 TAG = 'python%d%d' % sys.version_info[:2]
 PS3RECOMP_TOOLS = os.path.join(ROOT, 'deps', 'ps3recomp', 'tools')
 
-APP = [os.path.join(HERE, '360convert.py'), os.path.join(HERE, 'ps3crypto.py'), os.path.join(TOOLS, 'rehost_scan.py')] + \
+APP = [os.path.join(HERE, '360convert.py'), os.path.join(HERE, 'ps3crypto.py'), os.path.join(HERE, 'pssg_fit.py'),
+       os.path.join(TOOLS, 'rehost_scan.py')] + \
       [os.path.join(PS3RECOMP_TOOLS, m) for m in ('ppu_loader.py', 'elf_parser.py', 'lift_prx.py')]
 PACKAGES = ['pycryptodome']
 

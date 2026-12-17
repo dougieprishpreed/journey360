@@ -26,7 +26,8 @@ license (`.rap`).
 1. Put the `.rap` beside the `.pkg` (or 360convert will ask for it).
 2. Run `360convert.cmd` and choose the `.pkg` in the dialog, or drop the `.pkg` onto `360convert.cmd`.
 3. It makes a `journey360` folder beside itself, holding `EBOOT.elf`, `rehost.bin`, `elfUAGold.prxb`,
-   `HotLoadUAGold.prxb` and `disc\PS3_GAME\...`. It takes about 600 MB.
+   `HotLoadUAGold.prxb` and `disc\PS3_GAME\...`. It takes about 600 MB. The game's large textures (1024 and up,
+   menus and story murals aside) are stored one mip level smaller, so the game fits in the 360's 512 MB.
 4. Put your own `default.xex` in that folder and copy the folder to the console (for example `E:\Apps\journey360`
    on a USB drive).
 
@@ -45,6 +46,8 @@ of the sound streams) are stored shortened, and the port finds them under those 
   post-processing needs.
 - Fixed in round 4: the sand particles' float precision (they went NaN and overflowed the sand texture job's
   buffer).
+- Round 5: the large textures one mip level smaller (360convert), as Journey keeps every texture loaded and the
+  360 holds each one twice (the game's copy and the GPU's).
 - Next: console test results, then whatever they show.
 
 ## Credits
