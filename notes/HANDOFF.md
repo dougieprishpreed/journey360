@@ -25,6 +25,9 @@ It was not that job's fault (runs 92-97):
   `J360_SPU_EXACT_JOBS`). Run 95 (150 s): finite positions every cycle, no assertion (run 93: 16 by 110 s).
   Run 97 (600 s): 730 flips (run 90: 671), no job assertion, no halted SPU, no bad FIFO word, no cloth NaN. The
   candidate console build (this state) is staged in E:\Apps\journey360.
+  Run 98 (900 s, `PAD_CLOCK=flips`, START/CROSS presses at flips 640-770, `PAD_STICK` forward from 780): 799 flips,
+  nothing new. Past the load the host draws about 0.2 frames a second and stays on the title (music 1mD1, desert
+  ambience); gameplay is for the console test.
 
 Diagnostics added: `SPURS_JOB_ASSERT_DUMP=<n>` (registers, ioBuffer and, with `SPURS_JOB_ASSERT_SPREL=<off>:<len>`,
 the store at SP + off, for the first n jobs that stop on their assertion), `SPURS_JOB_ASSERT_LS=<image>` (that image's
