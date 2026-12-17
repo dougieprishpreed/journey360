@@ -27,7 +27,18 @@ static const char* const k_f360_env_defaults[][2] = {
     { "SPURS_JC_SYNC", "1" },
     /* cellSpurs.c jc_async_kick (hw60): the walk on a thread of its own, Run returning at once, except for a chain that
      * holds a job SPURS_JC_SYNC_BINS names (default the loader's item copies, 0x563200), walked as SPURS_JC_SYNC says. */
-    { "SPURS_JC_ASYNC", "0" },    /* journey360: the walk inside Run until Journey's chains are known */
+    /* journey360: on. Journey's three chains (ParticleRender, ParticleUpdate, Ribbons) are service loops that start
+     * with a GUARD the main thread notifies each frame: walked inside Run, the main thread sat 20 s at each guard
+     * (run45-47, the game stopped ~45 s in). A chain with a GUARD always goes to the walker (jc_holds_sync_job). */
+    { "SPURS_JC_ASYNC", "1" },
+    /* cellSpurs.c jc_sync_bin: none (Katamari's loader copy binary, 0x563200, is not Journey's). */
+    { "SPURS_JC_SYNC_BINS", "0" },
+    /* cellGcmSys.c gcm_park_grace_ms: a self-JUMP park in the command buffer waits for its patch as the RSX does
+     * (24 days). Journey's SPU jobs fill the holes its PPU leaves as parks; after the default 50 ms the drain jumped
+     * to `put` over them, labels passed fences whose SPU work had not run, and the PPU reused job descriptors the SPU
+     * still read: malformed DMAs (PM image 117: 16 KB GETs from 0x15A02EA8, PUTs to EA 0), the heap filling up and
+     * the upload tree corrupted (run28-49). run50: none of those. */
+    { "GCM_PARK_GRACE_MS", "2000000000" },
     /* rsx_vulkan_backend.c vk_rs_rows (hw61): 1280x720 colour and depth targets drawn at 1280x672, so the scene's
      * two-colour passes fit eDRAM whole (3 x 672 of its 2,048 tiles) instead of being drawn in bands; =0: 720 rows. */
     { "F360_RENDER_ROWS", "672" },
@@ -51,6 +62,9 @@ static const char* const k_f360_env_defaults[][2] = {
      * "tiny distorted sound effects with pauses"); the PC's zero-extended return hid it (hw10 sweep). */
     { "PS3_PRIO_START", "1" },
 #ifdef F360_XSDK
+    /* journey360: shader_pack_xsdk.c's glslang keeps each program's SPIR-V here (rehost_main.c makes the folder), so
+     * a later run skips its compile; vulkan4xenon keeps the Xenos containers in cache\xsc-<version>. */
+    { "PS3RECOMP_SPIRV_CACHE", "cache/spirv" },
     /* rsx_vulkan_backend.c vk_cap_*: the console's black screen (hw06). From each of these flips, three presents
      * write the flipped surface, the target the present samples and the present's own picture beside the XEX as
      * f360_cap_<flip>_<stage>.bmp, with a "capture:" line in the log. A diagnostic: F360_CAPTURE=0 turns it off. */

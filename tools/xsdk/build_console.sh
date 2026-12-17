@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Builds journey360's console tree (console/) in WSL (CTR360-XSDK distro) for one platform.
 #   wsl.exe -d CTR360-XSDK --exec bash /mnt/f/.../journey360/tools/xsdk/build_console.sh [linux64|xsdk] [target]
+# xsdk writes /opt/journey360-xsdk/build-xsdk/default.xex; linux64 the test host binary build-linux64/f360.
 # The sources are synced to Linux's own file system first (/opt/journey360-xsdk/src), where builds are fast.
 set -euo pipefail
 PLATFORM=${1:-linux64}
-TARGET=${2:-all}
+TARGET=${2:-f360}   # the console build writes default.xex (console/CMakeLists.txt)
 ROOT=/mnt/f/downloads/temp/python/hermes/journey360
 SRC=/opt/journey360-xsdk/src
 BUILD=/opt/journey360-xsdk/build-$PLATFORM
@@ -56,6 +57,13 @@ if [ "$PLATFORM" = xsdk ] && [ -d "$ROOT/tools/xsdk/patches-v4x" ]; then
 		echo "applied vulkan4xenon $(basename "$patch")"
 	done
 fi
+# The plain vulkan4xenon library, brought up to date with its sources (the patches above change them; make rebuilds
+# only what changed). journey360's first console link found the checkout's library older than its patches.
+if [ "$PLATFORM" = xsdk ]; then
+	make -C /opt/journey360-xsdk/deps/vulkan4xenon -s -j"$(nproc)" BUILD=build \
+		XSDK=/opt/journey360-xsdk/deps/xsdk TOOLCHAIN=/opt/ctr360-xsdk/toolchain/bin/powerpc-xsdk-elf- \
+		build/libvulkan4xenon.a || { echo "vulkan4xenon build failed"; exit 1; }
+fi
 if [ "$PLATFORM" = xsdk ] && [ "${V4X_PROFILE:-0}" = 1 ]; then
 	make -C /opt/journey360-xsdk/deps/vulkan4xenon -s -j"$(nproc)" BUILD=build-profile V4X_PROFILE=1 \
 		XSDK=/opt/journey360-xsdk/deps/xsdk TOOLCHAIN=/opt/ctr360-xsdk/toolchain/bin/powerpc-xsdk-elf- \
@@ -63,8 +71,14 @@ if [ "$PLATFORM" = xsdk ] && [ "${V4X_PROFILE:-0}" = 1 ]; then
 	V4X_LIB=/opt/journey360-xsdk/deps/vulkan4xenon/build-profile/libvulkan4xenon.a
 	echo "linking the profiling vulkan4xenon"
 fi
+# The Cloth chain's SPU images (binaries 0x581C80, 0x587C00, 0x58A300, 0x58D280, 0x594280) with the SPU's exact
+# float forms: with the approximate ones the scarf's cloth state went NaN ("Invalid sound volume nan for Cape-End_L"
+# every frame, test host runs 68-76; none with these exact, run 77). J360_SPU_EXACT_JOBS overrides the list (empty:
+# none).
+J360_CLOTH_JOBS="jjob_00581C80;jjob_00587C00;jjob_0058A300;jjob_0058D280;jjob_00594280"
 cmake -S "$SRC/console" -B "$BUILD" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TC" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-	-DF360_V4X_LIB="$V4X_LIB" -DF360_SPU_PREF_CHECK="${F360_SPU_PREF_CHECK:-OFF}" -DF360_HOT_O3="${F360_HOT_O3:-OFF}" >/dev/null || { echo "configure failed"; exit 1; }
+	-DF360_V4X_LIB="$V4X_LIB" -DF360_SPU_PREF_CHECK="${F360_SPU_PREF_CHECK:-OFF}" -DF360_HOT_O3="${F360_HOT_O3:-OFF}" \
+	-DJ360_SPU_EXACT_JOBS="${J360_SPU_EXACT_JOBS-$J360_CLOTH_JOBS}" >/dev/null || { echo "configure failed"; exit 1; }
 cmake --build "$BUILD" --target "$TARGET" -- -k 0 -j"${JOBS:-6}" 2>&1 | tee "$BUILD/build.log" | grep -E "error|FAILED|warning: implicit" | head -80 || true
 tail -1 "$BUILD/build.log"
 # The Xenon's VMX lacks AltiVec's integer multiplies and sums (vmule*/vmulo*/vmsum*/vsum*, vmhaddshs, vmladduhm) and
@@ -74,8 +88,8 @@ if [ "$PLATFORM" = xsdk ] && [ -f "$BUILD/f360" ]; then
 	BAD='\s(vmhaddshs|vmhraddshs|vmladduhm|vmsummbm|vmsumshm|vmsumshs|vmsumubm|vmsumuhm|vmsumuhs|vmulesb|vmulesh|vmuleub|vmuleuh|vmulosb|vmulosh|vmuloub|vmulouh|vsumsws|vsum2sws|vsum4sbs|vsum4shs|vsum4ubs|vpkpx|vupkhpx|vupklpx)\s'
 	n=$(/opt/ctr360-xsdk/toolchain/bin/powerpc-xsdk-elf-objdump -d --no-show-raw-insn "$BUILD/f360" | grep -cE "$BAD" || true)
 	if [ "$n" != 0 ]; then
-		echo "xenon_vmx_check: $n instructions the Xenon doesn't have -- f360.xex removed"
-		rm -f "$BUILD/f360.xex"
+		echo "xenon_vmx_check: $n instructions the Xenon doesn't have -- default.xex removed"
+		rm -f "$BUILD/default.xex"
 		exit 1
 	fi
 	echo "xenon_vmx_check: no AltiVec instruction the Xenon lacks"

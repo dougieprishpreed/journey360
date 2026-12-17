@@ -16,6 +16,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>   /* journey360: mkdir (the console's shader caches) */
 
 extern const char* ppu_vfs_root;
 extern void ppu_hle_init(void);
@@ -51,6 +52,7 @@ static volatile unsigned s_flips;
 #if defined(__linux__)
 #include <signal.h>
 #include <ucontext.h>
+#include <sys/syscall.h>
 /* A fault: where, in guest terms when the PC is in the code pool. */
 static void on_fault(int sig, siginfo_t* si, void* uc_)
 {
@@ -61,6 +63,20 @@ static void on_fault(int sig, siginfo_t* si, void* uc_)
             sig, nip, rh_guest_code(nip), si->si_addr, lr, rh_guest_code(lr), uc->uc_mcontext.regs->gpr[1],
             uc->uc_mcontext.regs->gpr[2], uc->uc_mcontext.regs->gpr[3], uc->uc_mcontext.regs->gpr[4],
             uc->uc_mcontext.regs->gpr[9], uc->uc_mcontext.regs->gpr[11]);
+    {   /* every GPR, and the 0x40 bytes at each one that points into guest memory */
+        const unsigned long* g = (const unsigned long*)uc->uc_mcontext.regs->gpr;
+        fprintf(stderr, "[rehost] gprs:");
+        for (int k = 0; k < 32; k++) fprintf(stderr, "%s r%d=%lX", k % 8 ? "" : "\n ", k, g[k]);
+        fprintf(stderr, "\n");
+        for (int k = 3; k < 32; k++) {
+            const unsigned long v = g[k];
+            if (v < 0x10000ul || v >= 0x30000000ul || (v & 3)) continue;
+            fprintf(stderr, "[rehost]  r%d -> %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X\n", k,
+                    vm_read32(v), vm_read32(v + 4), vm_read32(v + 8), vm_read32(v + 12), vm_read32(v + 16),
+                    vm_read32(v + 20), vm_read32(v + 24), vm_read32(v + 28), vm_read32(v + 32), vm_read32(v + 36),
+                    vm_read32(v + 40), vm_read32(v + 44), vm_read32(v + 48), vm_read32(v + 52));
+        }
+    }
     {   /* journey360: the guest back chain (each frame's saved LR, in guest terms), when the stack is guest memory */
         unsigned long sp = uc->uc_mcontext.regs->gpr[1];
         fprintf(stderr, "[rehost] back chain:");
@@ -75,8 +91,45 @@ static void on_fault(int sig, siginfo_t* si, void* uc_)
     }
     _exit(128 + sig);
 }
+/* J360_SAMPLE_MAIN=1: once a second the watchdog signals the game's main thread (SIGUSR2) and this prints where its
+ * guest code is (PC, LR, back chain): a main thread spinning in guest code, with no import or syscall to show in the
+ * trail. The test host only. */
+static pthread_t s_main_thread;
+static void on_sample(int sig, siginfo_t* si, void* uc_)
+{
+    (void)sig; (void)si;
+    ucontext_t* uc = (ucontext_t*)uc_;
+    const unsigned long nip = uc->uc_mcontext.regs->nip, lr = uc->uc_mcontext.regs->link;
+    char line[512];
+    /* the main thread (J360_SAMPLE_MAIN), or a job chain walk's (J360_SAMPLE_WALKS): host nip/lr as well, for code
+     * outside the guest image (lifted SPU jobs; work/wsl_sym.sh names them) */
+    int n = pthread_equal(pthread_self(), s_main_thread)
+        ? snprintf(line, sizeof line, "[sample] main")
+        : snprintf(line, sizeof line, "[sample] tid %ld", (long)syscall(SYS_gettid));
+    n += snprintf(line + n, sizeof line - n, " host nip %lX lr %lX", nip, lr);
+    n += snprintf(line + n, sizeof line - n, " at 0x%08X lr 0x%08X r3 %08lX r4 %08lX r31 %08lX chain:", rh_guest_code(nip),
+                     rh_guest_code(lr), uc->uc_mcontext.regs->gpr[3] & 0xFFFFFFFFul,
+                     uc->uc_mcontext.regs->gpr[4] & 0xFFFFFFFFul, uc->uc_mcontext.regs->gpr[31] & 0xFFFFFFFFul);
+    unsigned long sp = uc->uc_mcontext.regs->gpr[1];
+    for (int k = 0; k < 12 && sp && sp < 0x100000000ul && n < (int)sizeof line - 12; k++) {
+        const uint32_t next = vm_read32((uint32_t)sp + 4);
+        if (!next || next <= sp) break;
+        const uint32_t ra = vm_read32(next + 20);
+        n += snprintf(line + n, sizeof line - n, " %06X", rh_guest_code(ra) ? rh_guest_code(ra) : ra);
+        sp = next;
+    }
+    line[n++] = '\n';
+    (void)!write(2, line, (size_t)n);
+}
 static void install_fault_handler(void)
 {
+    if (getenv("J360_SAMPLE_MAIN") || getenv("J360_SAMPLE_WALKS")) {
+        struct sigaction ss;
+        memset(&ss, 0, sizeof ss);
+        ss.sa_sigaction = on_sample;
+        ss.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigaction(SIGUSR2, &ss, NULL);
+    }
     /* F360_NO_FAULT_HANDLER=1: the default action, so qemu writes a core file to read with gdb (a fault on an
      * overflowed stack can't run the handler anyway: hw12q2/q4 died with exit 139 and no line). */
     if (getenv("F360_NO_FAULT_HANDLER")) return;
@@ -90,6 +143,24 @@ static void install_fault_handler(void)
 }
 #else
 static void install_fault_handler(void) {}
+#endif
+#if defined(__linux__)
+static void sample_main(void)
+{
+    static int on = -1, walks = -1;
+    if (on < 0) on = getenv("J360_SAMPLE_MAIN") ? 1 : 0;
+    if (on && s_main_thread) pthread_kill(s_main_thread, SIGUSR2);
+    /* J360_SAMPLE_WALKS=1: each second, every job chain walk 5 s or more on one command (cellSpurs_stuck_walks) */
+    if (walks < 0) walks = getenv("J360_SAMPLE_WALKS") ? 1 : 0;
+    if (walks) {
+        extern int cellSpurs_stuck_walks(unsigned long* tids, int max, unsigned long long ms);
+        unsigned long tids[16];
+        const int n = cellSpurs_stuck_walks(tids, 16, 5000);
+        for (int i = 0; i < n; i++) syscall(SYS_tgkill, (long)getpid(), (long)tids[i], SIGUSR2);
+    }
+}
+#else
+static void sample_main(void) {}
 #endif
 
 #if defined(F360_XSDK)
@@ -527,7 +598,50 @@ static void* watchdog(void* arg)
     const unsigned secs = (unsigned)(uintptr_t)arg;
     for (unsigned s = 0; s < secs; s++) {
         sleep(1);
-        if ((s + 1) % 10 == 0) fprintf(stderr, "[rehost] %u s, %u flips\n", s + 1, s_flips);
+        if ((s + 1) % 10 == 0) {
+            fprintf(stderr, "[rehost] %u s, %u flips\n", s + 1, s_flips);
+            /* each guest thread's last import (and caller) and last syscall (its site and the LR there), as the
+             * console's heartbeat writes them */
+            for (unsigned i = 0; i < RH_TRAIL_SLOTS; i++) {
+                const rh_trail* t = &g_rh_trail[i];
+                if (!t->hle_calls && !t->sc_calls) continue;
+                fprintf(stderr, "[trail] %u s: t%u nid %08X<-%06X x%u sc %u@%06X<-%06X x%u\n", s + 1, i, (unsigned)t->nid,
+                        (unsigned)t->nid_lr, (unsigned)t->hle_calls, (unsigned)t->sc, (unsigned)t->sc_site,
+                        (unsigned)t->sc_lr, (unsigned)t->sc_calls);
+            }
+            { extern void cellSpurs_watch(void); cellSpurs_watch(); }
+            /* J360_PEEK=addr[:words][,addr[:words]...] (hex guest addresses): those words each 10 s, for a value
+             * the game waits on (journey360: the SandTex counter the main thread polls) */
+            { const char* pk = getenv("J360_PEEK");
+              while (pk && *pk) {
+                  char* end; const unsigned long a = strtoul(pk, &end, 16); unsigned n = 4;
+                  if (*end == ':') n = (unsigned)strtoul(end + 1, &end, 10);
+                  if (n > 32) n = 32;
+                  fprintf(stderr, "[peek] %u s: 0x%08lX:", s + 1, a);
+                  for (unsigned k = 0; k < n; k++)
+                      fprintf(stderr, " %08X", (unsigned)((const volatile uint32_t*)(uintptr_t)(a & ~3ul))[k]);
+                  fputc('\n', stderr);
+                  pk = *end == ',' ? end + 1 : NULL;
+              } }
+        }
+        sample_main();
+        {   /* J360_RING=1: workload 0's job ring (0xE92400: +0x10 write, +0x90 read), each second */
+            static int on = -1;
+            if (on < 0) on = getenv("J360_RING") ? 1 : 0;
+            if (on) {
+                const uint32_t* r = (const uint32_t*)(uintptr_t)0xE92400u;
+                const uint32_t w = r[4], rd = r[0x90 / 4];
+                const uint32_t* e = (const uint32_t*)(uintptr_t)rd;
+                extern unsigned long long g_probe_hits[16];
+                extern _Atomic unsigned long long g_spu_count_ea_gets, g_spu_count_flag_puts;
+                fprintf(stderr, "[ring] %u s: write %08X read %08X (%d queued) at read: %08X %08X %08X %08X | job gets %llu, "
+                                "flag puts %llu, probes %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                        s + 1, w, rd, rd && w ? (int)((w - rd) & 0x7FFF) / 32 : -1, rd ? e[0] : 0, rd ? e[1] : 0,
+                        rd ? e[2] : 0, rd ? e[3] : 0, (unsigned long long)g_spu_count_ea_gets,
+                        (unsigned long long)g_spu_count_flag_puts, g_probe_hits[0], g_probe_hits[1], g_probe_hits[2],
+                        g_probe_hits[3], g_probe_hits[4], g_probe_hits[5], g_probe_hits[6], g_probe_hits[7]);
+            }
+        }
     }
     fprintf(stderr, "[rehost] time limit (%u s): %u flips -- exiting\n", secs, s_flips);
 #if !defined(F360_XSDK)
@@ -561,6 +675,14 @@ int main(int argc, char** argv)
     {   extern void f360_microbench(void);   /* platform/rehost_xsdk.c (hw35): the machine's costs, once */
         f360_microbench(); }
     rh_report_ranges();
+    {   /* journey360: the shaders are compiled on the console the first time each is drawn (no PC build makes a pack
+         * for Journey): glslang's SPIR-V in cache\spirv (PS3RECOMP_SPIRV_CACHE, f360_defaults.h) and vulkan4xenon's
+         * Xenos containers in cache\xsc-<version>, both kept for the next run. */
+        extern void v4x_set_shader_cache(const char* directory);
+        (void)mkdir("cache", 0777);
+        (void)mkdir("cache/spirv", 0777);
+        v4x_set_shader_cache("cache");
+    }
     {   /* Save data's scratch defaults to 0x024E0000, inside xsdk's own heap on the console. */
         extern int32_t cellSaveData_set_scratch_region(uint32_t base, uint32_t size);
         const int32_t sr = cellSaveData_set_scratch_region(RH_SAVEDATA_SCRATCH, 0x20000u);
@@ -601,6 +723,11 @@ int main(int argc, char** argv)
     if (rh_load(elf_path, patch_path, &img)) return 1;
 
     ppu_vfs_root = game_root;
+    {   /* journey360: the raw sys_fs layer (the game's libc fopen: Data/Scripts/Credits.txt) under the same root; it
+         * resolved against the working directory and the credits load got NULL and faulted (run48, ~45 s in). */
+        extern char g_sys_fs_root[512];
+        snprintf(g_sys_fs_root, sizeof g_sys_fs_root, "%s", game_root);
+    }
     ppu_hle_init();
     ppu_sysprx_register();
     j360_hle_register();
@@ -643,6 +770,9 @@ int main(int argc, char** argv)
     if (time_limit) pthread_create(&th, NULL, watchdog, (void*)(uintptr_t)time_limit);
 
     /* The main thread: what ppu_run sets up (runtime/ppu/ppu_loader.cpp). */
+#if defined(__linux__)
+    s_main_thread = pthread_self();
+#endif
     static ppu_context ctx;
     memset(&ctx, 0, sizeof ctx);
     ctx.thread_id = ppu_thread_register_main_priority(1001);

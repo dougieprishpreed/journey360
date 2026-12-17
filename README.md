@@ -5,8 +5,10 @@ consoles. It runs the game's own PowerPC code natively on the 360's Xenon CPU (b
 the PS3 firmware calls through a high-level emulation layer (ps3recomp's runtime), the SPU code lifted to C, and the
 RSX drawing through ps3recomp's Vulkan renderer on vulkan4xenon. It is built with xSDK.
 
-**Status: work in progress, not playable yet.** The game boots on the test host (a big-endian PowerPC Linux build
-run under qemu), loads its data and runs its frame loop, and stops during the startup loading. See "Progress" below.
+**Status: work in progress, a console test candidate.** On the test host (a big-endian PowerPC Linux build run
+under qemu, far slower than a console) the game boots, gets through its startup load and keeps drawing frames with
+all its SPU job chains, the cloth and post-processing included, with no stall in a 10-minute run. Whether it plays
+on a console is what the candidate build shows. See "Progress" below.
 
 No game data is in this repository. You need your own copy of Journey from the PlayStation Store: its `.pkg` and its
 license (`.rap`).
@@ -35,11 +37,13 @@ of the sound streams) are stored shortened, and the port finds them under those 
 ## Progress
 
 - Done: package unpacking and decryption (PKG, RAP, NPDRM SELF/SPRX, EDAT), the re-host loader, the PRX modules, the
-  file system (including stream reads), the SPURS policy modules and job overlays (lifted), the EDAT license check.
-- Now: the startup load runs the game's 73 MB heap out of room. Texture data waits on a completion flag that the
-  SPU texture job should set, and that job is never queued yet.
-- Next: the console renderer's shaders (HLSL compiled on the console via glslang + SPIRV-Tools), the first console
-  candidate.
+  file system (including stream reads and the shortened names), the SPURS policy modules and job overlays (lifted),
+  the EDAT license check, the startup load, the nine per-frame SPU job chains (particles, ribbons, fluid, sand,
+  cloth, voxels, dunes), shaders compiled on the console (glslang + SPIRV-Tools) with a cache beside the XEX.
+- Fixed in round 3: SPU jobs' memory-check guard words, the SPURS kernel area some jobs read, the command buffer's
+  wrap, the scarf cloth's float precision, RSX reports landing in the command buffer, and the report area the
+  post-processing needs.
+- Next: console test results, then whatever they show.
 
 ## Credits
 

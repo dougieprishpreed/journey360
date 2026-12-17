@@ -85,8 +85,38 @@ if(F360_PLATFORM STREQUAL "xsdk")
     set(F360_V4X "/opt/journey360-xsdk/deps/vulkan4xenon" CACHE PATH "vulkan4xenon checkout, built")
     set(F360_SHADERS "${F360_WORK}/shaders/console")
     target_sources(f360_rt PRIVATE "${PS3RECOMP_DIR}/libs/video/rsx_vulkan_backend.c"
-        "${CMAKE_CURRENT_SOURCE_DIR}/platform/shader_pack_xsdk.c"
-        "${F360_SHADERS}/f360_shader_pack.c" "${F360_SHADERS}/f360_bundle.c")
+        "${CMAKE_CURRENT_SOURCE_DIR}/platform/shader_pack_xsdk.c")
+    # journey360: the pack and the bundle only where a PC build made them (forever360's way); Journey has none, so
+    # by default every program is compiled on the console (below) and vulkan4xenon runs xost on its SPIR-V.
+    if(EXISTS "${F360_SHADERS}/f360_shader_pack.c")
+        target_sources(f360_rt PRIVATE "${F360_SHADERS}/f360_shader_pack.c")
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/platform/shader_pack_xsdk.c" APPEND PROPERTY
+            COMPILE_DEFINITIONS J360_HAVE_PACK=1)
+    endif()
+    if(EXISTS "${F360_SHADERS}/f360_bundle.c")
+        target_sources(f360_rt PRIVATE "${F360_SHADERS}/f360_bundle.c")
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/platform/shader_pack_xsdk.c" APPEND PROPERTY
+            COMPILE_DEFINITIONS J360_HAVE_BUNDLE=1)
+    endif()
+    # journey360: glslang (HLSL) and SPIRV-Tools' optimiser built for xsdk (tools/xsdk/build_glslang.sh): ps3recomp's
+    # rsx_shader_spirv.cpp under other names, which shader_pack_xsdk.c calls for each program the pack lacks.
+    set(F360_GLSLANG "/opt/journey360-xsdk/glslang-xsdk" CACHE PATH "glslang + SPIRV-Tools built for xsdk")
+    if(EXISTS "${F360_GLSLANG}/lib/libglslang.a")
+        set(_j360_spv "${PS3RECOMP_DIR}/libs/video/rsx_shader_spirv.cpp")
+        target_sources(f360_rt PRIVATE "${_j360_spv}")
+        set_property(SOURCE "${_j360_spv}" APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_HAVE_SPIRV_TRANSLATION=1
+            rsx_hlsl_to_spirv=j360_glslang_to_spirv rsx_hlsl_to_spirv_available=j360_glslang_available
+            rsx_hlsl_to_spirv_set_xenos=j360_glslang_set_xenos rsx_hlsl_to_spirv_cache_stats=j360_glslang_cache_stats
+            rsx_hlsl_to_spirv_cache_reset=j360_glslang_cache_reset)
+        set_property(SOURCE "${_j360_spv}" APPEND PROPERTY INCLUDE_DIRECTORIES "${F360_GLSLANG}/include")
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/platform/shader_pack_xsdk.c" APPEND PROPERTY
+            COMPILE_DEFINITIONS J360_GLSLANG=1)
+        file(GLOB _j360_gl_libs "${F360_GLSLANG}/lib/*.a")
+        target_link_libraries(f360_rt PUBLIC -Wl,--start-group ${_j360_gl_libs} -Wl,--end-group)
+        message(STATUS "glslang for the console: ${_j360_gl_libs}")
+    else()
+        message(WARNING "no glslang for xsdk in ${F360_GLSLANG}: programs the shader pack lacks draw nothing")
+    endif()
     target_include_directories(f360_rt PUBLIC "${F360_V4X}/include" "${F360_V4X}/third_party/vulkan-headers/include")
     # build_console.sh sets it to a V4X_PROFILE=1 build (build-profile/) when run with V4X_PROFILE=1: vulkan4xenon then
     # logs its submit's stages, the GPU's time and its waits every 10 s.
@@ -157,6 +187,21 @@ endif()
 if(_f360_spu_defs)
     set_source_files_properties(${F360_SPU_SOURCES} PROPERTIES COMPILE_DEFINITIONS "${_f360_spu_defs}")
 endif()
+# journey360: J360_SPU_EXACT_JOBS=<image dir>;... (such as jjob_00594280): those lifted images with the SPU's exact
+# float forms, the rest as above -- to test whether a job's results depend on the approximate floats.
+set(J360_SPU_EXACT_JOBS "" CACHE STRING "lifted SPU images built with the exact float forms")
+if(J360_SPU_EXACT_JOBS)
+    set(_j360_exact_defs ${_f360_spu_defs})
+    list(REMOVE_ITEM _j360_exact_defs "SPU_VMX_APPROX_FLOAT=1")
+    foreach(_src ${F360_SPU_SOURCES})
+        foreach(_job ${J360_SPU_EXACT_JOBS})
+            if(_src MATCHES "/${_job}/")
+                set_source_files_properties(${_src} PROPERTIES COMPILE_DEFINITIONS "${_j360_exact_defs}")
+                message(STATUS "exact SPU floats: ${_src}")
+            endif()
+        endforeach()
+    endforeach()
+endif()
 
 # The re-hosted game: the core, the platform layer and its thunks, the reused scaffold files and the NID table.
 if(F360_PLATFORM STREQUAL "linux64")
@@ -173,6 +218,12 @@ else()
     target_link_libraries(f360 PRIVATE f360_rt)
     set_source_files_properties(rehost/rehost_xsdk.S PROPERTIES COMPILE_OPTIONS "-Wa,-mregnames")
     xsdk_add_xex(f360)
+    # journey360: the console build's file is default.xex, the name it has beside the data. xsdk_add_xex names it after
+    # the target (f360, the name of the forever360 tree this one comes from); renaming the target would move every
+    # object and rebuild the lifted SPU code, so the XEX is renamed once written.
+    add_custom_command(TARGET f360 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E rename "$<TARGET_FILE_DIR:f360>/f360.xex" "$<TARGET_FILE_DIR:f360>/default.xex"
+        VERBATIM)
 endif()
 target_compile_options(f360 PRIVATE -w -O2)
 if(F360_PLATFORM STREQUAL "linux64")

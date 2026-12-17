@@ -320,8 +320,23 @@ static unsigned rebase_text_consts(uint8_t* pool, uint32_t code_va, uint32_t tex
             const uint32_t v = be32(pool + (b - code_va)), op = v >> 26;
             if (op == 16 || op == 18 || op == 19) break;                     /* a branch */
             const uint32_t f1 = (v >> 21) & 31, f2 = (v >> 16) & 31, f3 = (v >> 11) & 31;
-            const int x_form = op == 31 || op == 4;
-            if (f1 != rx && f2 != rx && !(x_form && f3 == rx)) continue;
+            /* Only GPR fields count as a use. run50 faulted at 0x59D88: `lis r3,6` then `vmaddfp v3,...` (op 4, all
+             * vector registers) was taken for r3's first use, so `addi r3,r3,-0x6BE0` (lvx's 0x59420) was left
+             * below the window. Vector ALU ops (4) and FP arithmetic (59, 63) name no GPR; FP loads and stores (48-55)
+             * and the vector/FP indexed loads and stores (31) name an FPR or VR first. */
+            if (op == 4 || op == 59 || op == 63) continue;
+            int f1_gpr = !(op >= 48 && op <= 55);
+            if (op == 31) {
+                switch ((v >> 1) & 0x3FF) {
+                case 6: case 7: case 38: case 39: case 71: case 103: case 135: case 167: case 199: case 231:
+                case 359: case 487: case 519: case 551: case 647: case 679: case 775: case 807: case 903: case 935:
+                case 535: case 567: case 599: case 631: case 663: case 695: case 727: case 759: case 983:
+                    f1_gpr = 0; break;
+                default: break;
+                }
+            }
+            const int x_form = op == 31;
+            if (!(f1_gpr && f1 == rx) && f2 != rx && !(x_form && f3 == rx)) continue;
             /* addi rY,rX,lo -- or addic[.] (12, 13): Journey's SNC builds as many addresses with addic (the error
              * text MspaceAllocator::Malloc prints: lis r4,0x55; addic r4,r4,-0xA28). Its carry is the same either
              * way: only the high halfword moves. */

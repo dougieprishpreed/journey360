@@ -12,16 +12,34 @@
 #include "ps3emu/ps3types.h"
 
 typedef struct { uint64_t key; uint32_t words; const uint32_t* spirv; } F360ShaderPackEntry;
+#if defined(J360_HAVE_PACK)
 extern const uint32_t f360_shader_pack_count;
 extern const F360ShaderPackEntry f360_shader_pack[];
+#else
+/* journey360: no pack (there is no PC build to make one): every program goes to glslang (J360_GLSLANG). */
+static const uint32_t f360_shader_pack_count = 0;
+static const F360ShaderPackEntry f360_shader_pack[1];
+#endif
+#if defined(J360_GLSLANG)
+/* ps3recomp's rsx_shader_spirv.cpp, built with its names moved (console/CMakeLists.txt): glslang's HLSL front end and
+ * SPIRV-Tools' legalisation on the console, its SPIR-V kept in PS3RECOMP_SPIRV_CACHE for the next run. */
+extern int j360_glslang_to_spirv(const char* hlsl, int stage, u32* words, u32 max_words, u32* out_words, char* log,
+                                 u32 log_size);
+extern void j360_glslang_set_xenos(int on);
+#endif
 
 /* vulkan4xenon refers to its bundle weakly (src/shader.c), and f360_bundle.c sits in the f360_rt archive, so with no
  * strong reference the linker left it out: through hw04 v4x_shader_bundle was NULL and the console ran xost on every
  * module ("vulkan4xenon: compiled SPIR-V ..."). This file is always linked (the backend calls rsx_hlsl_to_spirv), so
  * referring to the bundle here pulls it in. */
 #include "vulkan4xenon.h"
+#if defined(J360_HAVE_BUNDLE)
 extern const V4xShaderBundle v4x_shader_bundle;
 const V4xShaderBundle* volatile f360_shader_bundle_ref = &v4x_shader_bundle;
+#else
+static const V4xShaderBundle f360_no_bundle;   /* journey360: vulkan4xenon compiles each module with xost */
+const V4xShaderBundle* volatile f360_shader_bundle_ref = &f360_no_bundle;
+#endif
 
 int rsx_hlsl_to_spirv_available(void)
 {
@@ -33,7 +51,14 @@ int rsx_hlsl_to_spirv_available(void)
     }
     return 1;
 }
-void rsx_hlsl_to_spirv_set_xenos(int on) { (void)on; }   /* the pack is Xenos mode's */
+void rsx_hlsl_to_spirv_set_xenos(int on)   /* the pack is Xenos mode's */
+{
+#if defined(J360_GLSLANG)
+    j360_glslang_set_xenos(on);
+#else
+    (void)on;
+#endif
+}
 
 static uint64_t fnv1a(uint64_t h, const unsigned char* p, size_t n)
 {
@@ -74,8 +99,22 @@ int rsx_hlsl_to_spirv(const char* hlsl, int stage, u32* words, u32 max_words, u3
         *out_words = e->words;
         return 0;
     }
+#if defined(J360_GLSLANG)
+    {   /* journey360: compiled here, once (then from cache\spirv) */
+        static unsigned s_n;
+        const int r = j360_glslang_to_spirv(hlsl, stage, words, max_words, out_words, log, log_size);
+        if (s_n < 64) {
+            s_n++;
+            fprintf(stderr, "[shader] %s program %016llX: glslang %s (%u words)\n", stage ? "fragment" : "vertex",
+                    (unsigned long long)key, r == 0 ? "ok" : "FAILED", out_words ? (unsigned)*out_words : 0u);
+            if (r != 0 && log && log_size) fprintf(stderr, "[shader] %s\n", log);
+        }
+        if (r == 0) return 0;
+    }
+#endif
     note_miss(key, hlsl, stage);
-    if (log && log_size) snprintf(log, log_size, "program %016llX not in the shader pack", (unsigned long long)key);
+    if (log && log_size && !log[0])
+        snprintf(log, log_size, "program %016llX not in the shader pack", (unsigned long long)key);
     return -1;
 }
 

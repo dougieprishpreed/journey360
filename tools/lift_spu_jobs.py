@@ -136,6 +136,7 @@ if r.returncode != 0:
 
 text = open(reg, encoding="latin-1").read()
 added = 0
+aliased = set()
 for name, a, size, fp in jobs:
     m = re.search(r"spu_workload_register_img\(0x[0-9A-F]+ULL, (\w+), (\d+), \"(\w*" + name + r"\w*)\"\);", text)
     if not m:
@@ -143,6 +144,10 @@ for name, a, size, fp in jobs:
         continue
     line = (f'    spu_workload_register_img(0x{fp:016X}ULL, {m.group(1)}, {m.group(2)}, "{name}.raw");'
             f"  /* raw image, 0x{size:X} bytes at 0x{a:08X} (journey360) */\n")
+    if name not in aliased and not name.startswith("jpm_"):
+        # spu_workload.c spu_workload_find_ea: the binary by its address, for sizes built at run time (run51)
+        aliased.add(name)
+        line += f'    spu_workload_alias_ea(0x{a:08X}u, {m.group(1)}, {m.group(2)}, "{name}");\n'
     text = text.replace(m.group(0) + "\n", m.group(0) + "\n" + line, 1)
     added += 1
 ovl_added = 0
@@ -158,6 +163,7 @@ for name, a, size in ovls:
 if ovl_added:
     text = re.sub(r"^#include", "void spu_overlay_register_region(unsigned content_ea, unsigned span, int image_id);\n#include",
                   text, count=1, flags=re.M)
+# spu_workload_alias_ea: declared in spu_workload.h, which the registry includes
 print(f"{ovl_added} overlay regions registered")
 open(reg, "w", encoding="latin-1", newline="\n").write(text)
 print(f"{len(jobs)} jobs lifted, {added} raw-binary registrations added to {reg}")

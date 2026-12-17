@@ -175,27 +175,60 @@ static uint32_t probe_ra(uint32_t sp, int up)
     const uint32_t ra = vm_read32(sp + 20);
     return rh_guest_code(ra) ? rh_guest_code(ra) : ra;
 }
+unsigned long long g_probe_hits[16];   /* per probe position, for the host's once-a-second report (J360_RING) */
 static void rh_probe_hit(int index, ppu_context* c, uint32_t caller)
 {
+    __atomic_fetch_add(&g_probe_hits[index & 15], 1, __ATOMIC_RELAXED);
     enum { NLIVE = 1u << 20, NSITE = 512 };
     static struct { uint32_t ptr, size; uint16_t site; } *live;
     static struct { uint32_t ra1, ra2; uint64_t bytes, peak; uint32_t blocks; } site[NSITE];
     static unsigned nsite;
     static unsigned long long events, live_total;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    /* Handlers are chosen by the probed site, so any list of sites can be given. */
+    static const uint32_t k_role_site[8] = { 0x3D5204u, 0xB955Cu, 0xB9528u, 0x33F094u, 0x2AB2BCu, 0x2C7404u, 0x2C7E50u, 0x2D9688u };
+    const int slot = index;
+    index = 8;
+    for (int k = 0; k < 8; k++) if (s_probe_site(slot) == k_role_site[k]) { index = k; break; }
     if (index >= 8) {   /* plain hit counters: r3-r6 for the first few, a count every 256 */
         static unsigned long long nh[PROBE_MAX];
-        const unsigned long long n = ++nh[index];
+        const unsigned long long n = ++nh[slot];
+        index = slot;
         if (s_probe_site(index) == 0x002D8F94u && n <= 6) {   /* journey360: the texture object's IsA slot */
             const uint32_t o = (uint32_t)c->gpr[4], vt = vm_read32(o), opd = vm_read32(vt + 4);
             fprintf(stderr, "[probe] tex obj 0x%08X vt 0x%08X slot1 opd 0x%08X code 0x%08X; type 0xEA2A80: %08X %08X %08X %08X\n",
                     o, vt, opd, vm_read32(opd), vm_read32(0xEA2A80), vm_read32(0xEA2A84), vm_read32(0xEA2A88),
                     vm_read32(0xEA2A8C));
         }
+        if (s_probe_site(index) == 0x002D573Cu && vm_read32((uint32_t)c->gpr[3] + 0x1Cu) != 0) {
+            /* journey360: a wait on a fence object's in-flight flag (+0x1C); +0x18 the fence value */
+            static uint32_t seen[32]; static int ns;
+            const uint32_t o = (uint32_t)c->gpr[3];
+            int k = 0;
+            while (k < ns && seen[k] != o) k++;
+            if (k == ns && ns < 32) {
+                seen[ns++] = o;
+                fprintf(stderr, "[probe] fence wait #%d: obj 0x%08X: %08X %08X %08X %08X %08X %08X fence %08X busy %08X "
+                        "caller 0x%08X thread 0x%llX hit %llu\n", ns, o, vm_read32(o), vm_read32(o + 4), vm_read32(o + 8),
+                        vm_read32(o + 12), vm_read32(o + 16), vm_read32(o + 20), vm_read32(o + 24), vm_read32(o + 28),
+                        caller, (unsigned long long)c->thread_id, n);
+            }
+        }
+        if (s_probe_site(index) == 0x0002C1C8u) {   /* journey360: the frame's wait on a job chain's counter */
+            static uint32_t seen[32]; static int ns;
+            const uint32_t o = (uint32_t)c->gpr[3];
+            int k = 0;
+            while (k < ns && seen[k] != o) k++;
+            if (k == ns && ns < 32) {
+                seen[ns++] = o;
+                fprintf(stderr, "[probe] chain wait #%d: obj 0x%08X (counter 0x%08X = %u, guard 0x%08X) caller 0x%08X "
+                        "hit %llu\n", ns, o, o + 0x46FE00u, vm_read32(o + 0x46FE00u), o + 0x46FB80u, caller, n);
+            }
+        }
         if (n <= 6 || (n & 255) == 0)
-            fprintf(stderr, "[probe] #%d 0x%08X hit %llu: r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X lr 0x%08X\n", index,
-                    s_probe_site(index), n, (uint32_t)c->gpr[3], (uint32_t)c->gpr[4], (uint32_t)c->gpr[5],
-                    (uint32_t)c->gpr[6], caller);
+            fprintf(stderr, "[probe] #%d 0x%08X hit %llu: r3=0x%08X r4=0x%08X r5=0x%08X r6=0x%08X lr 0x%08X thread 0x%llX\n",
+                    index, s_probe_site(index), n, (uint32_t)c->gpr[3], (uint32_t)c->gpr[4], (uint32_t)c->gpr[5],
+                    (uint32_t)c->gpr[6], caller, (unsigned long long)c->thread_id);
         return;
     }
     if (index == 7) {   /* 0x2D9688: a texture job descriptor written at r8 into the ring at 0xE92400 */
@@ -223,7 +256,7 @@ static void rh_probe_hit(int index, ppu_context* c, uint32_t caller)
 #ifndef F360_XSDK
         /* Once: who holds a pointer to this slot's release flag (node+0x2E+i), or to the node or the slot's buffer?
          * Readable mappings below 4 GB, from /proc/self/maps (test host only). */
-        if (f28 && !f2e && scanned++ == 8) {
+        if (f28 && !f2e && scanned++ == 8 && getenv("J360_TEX_SCAN")) {
             const uint32_t want[3] = { ni + 0x2e, ni, (uint32_t)c->gpr[3] };
             static const char* what[3] = { "flag", "node+i", "buffer" };
             FILE* m = fopen("/proc/self/maps", "r");
@@ -324,6 +357,18 @@ static void rh_probe_hit(int index, ppu_context* c, uint32_t caller)
         }
 #endif
         cnt[f28 * 2 + f2e]++;
+        if ((n6 & 1023) == 0) {
+            const uint32_t rd = vm_read32(0xE92490);
+            fprintf(stderr, "[tex] ring 0xE92400: lock %u size %u [%08X..%08X) write %08X read %08X\n", vm_read32(0xE92400),
+                    vm_read32(0xE92404), vm_read32(0xE92408), vm_read32(0xE9240C), vm_read32(0xE92410), rd);
+            for (uint32_t e = rd - 0x40; e <= rd + 0x40; e += 0x20)
+                fprintf(stderr, "[tex]   %s%08X: %08X %08X %08X %08X %08X %08X %08X %08X\n", e == rd ? ">" : " ", e,
+                        vm_read32(e), vm_read32(e + 4), vm_read32(e + 8), vm_read32(e + 12), vm_read32(e + 16),
+                        vm_read32(e + 20), vm_read32(e + 24), vm_read32(e + 28));
+            fprintf(stderr, "[tex]   ring words 0x14..0x90:");
+            for (uint32_t o = 0x14; o <= 0x9C; o += 4) fprintf(stderr, " %08X", vm_read32(0xE92400 + o));
+            fprintf(stderr, "\n");
+        }
         if ((++n6 & 4095) == 0)
             fprintf(stderr, "[tex] walk: slots seen %llu: loaded+released %llu, loaded only %llu, released only %llu, neither %llu\n",
                     n6, cnt[3], cnt[2], cnt[1], cnt[0]);

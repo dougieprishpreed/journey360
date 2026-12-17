@@ -1,8 +1,502 @@
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 846f0a71..d755fc72 100644
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -2648,6 +2648,7 @@ static struct {
+     u16 max_grab;
+     int run_count;
+     volatile long running;   /* 1 while a host thread walks this chain */
++    volatile long shut;      /* journey360: ShutdownJobChain called since the last run (ends a guard wait) */
+ } s_jobchains[MAX_JOBCHAINS];
+ /* forever360: 1 when a run was asked for while the chain was being walked (jc_start, jc_thread). */
+ static volatile long s_jc_pending[MAX_JOBCHAINS];
+@@ -2817,7 +2818,7 @@ enum {                              /* CellSpursJobHeader (48 B) */
+  * inside cellSpursRunJobChain (its walk) and its render thread idle. Each runner (the walker's SPU number 0, the
+  * workers 1-5) keeps the job it runs and since when; each walking thread its chain, command and since when; the
+  * timed waits below and cellSpurs_watch (the heartbeat's) print them once a stall passes 3 s. */
+-enum { JC_WATCH_RUNNERS = 8, JC_WATCH_WALKS = 4 };
++enum { JC_WATCH_RUNNERS = 8, JC_WATCH_WALKS = 16 };   /* journey360: 16 (its nine guarded chains each walk for good) */
+ static volatile struct { u32 ea, bin; unsigned long long t0; } s_jcw_run[JC_WATCH_RUNNERS];
+ static volatile struct { unsigned long tid; u32 jc, pc, op, ext; unsigned long long t0, cmd_t0; } s_jcw_walk[JC_WATCH_WALKS];
+ static void jc_run_one_job_body(u32 job_ea, int idx, u32 size_desc);
+@@ -3106,10 +3107,22 @@ static void jc_watch_state(const char* why)
+             "%u finished, base 0x%08X%s\n", why, s_jcp.a_out, s_jcp.a_head, s_jcp.a_tail, s_jcp.next, s_jcp.count,
+             s_jcp.finished, s_jcp.base, s_jcp_busy ? " (open)" : "");
+     for (int i = 0; i < JC_WATCH_WALKS; i++)
+-        if (s_jcw_walk[i].t0)
++        if (s_jcw_walk[i].t0) {
++            /* journey360: a JOB names its descriptor and binary */
++            u32 desc = 0, bin = 0;
++            if (s_jcw_walk[i].op == 0 && s_jcw_walk[i].pc) {
++                desc = (u32)(vm_read64(s_jcw_walk[i].pc) & ~7ull);
++                if (desc) bin = (u32)(vm_read64(desc + JH_EA_BINARY) & ~7ull);
++            }
+             fprintf(stderr, "[cellSpurs] watch: walk on thread %lu: chain 0x%08X at 0x%08X (op %u ext 0x%02X, %llu ms "
+-                    "there), %llu ms in the walk\n", s_jcw_walk[i].tid, s_jcw_walk[i].jc, s_jcw_walk[i].pc,
+-                    s_jcw_walk[i].op, s_jcw_walk[i].ext, now - s_jcw_walk[i].cmd_t0, now - s_jcw_walk[i].t0);
++                    "there), %llu ms in the walk; job 0x%08X binary 0x%08X\n", s_jcw_walk[i].tid, s_jcw_walk[i].jc,
++                    s_jcw_walk[i].pc, s_jcw_walk[i].op, s_jcw_walk[i].ext, now - s_jcw_walk[i].cmd_t0,
++                    now - s_jcw_walk[i].t0, desc, bin);
++            if (s_jcw_walk[i].pc)   /* journey360: what the walk reaches next */
++                fprintf(stderr, "[cellSpurs] watch:   next %016llX %016llX %016llX %016llX\n",
++                        (unsigned long long)vm_read64(s_jcw_walk[i].pc + 8), (unsigned long long)vm_read64(s_jcw_walk[i].pc + 16),
++                        (unsigned long long)vm_read64(s_jcw_walk[i].pc + 24), (unsigned long long)vm_read64(s_jcw_walk[i].pc + 32));
++        }
+     for (int i = 0; i < JC_WATCH_RUNNERS; i++)
+         if (s_jcw_run[i].t0)
+             fprintf(stderr, "[cellSpurs] watch: runner %d: job 0x%08X (binary 0x%08X) for %llu ms\n", i,
+@@ -3156,6 +3169,22 @@ static void jc_async_wait(void)
+ }
+ 
+ /* hw26: the heartbeat's check (console and test host): a walk 3 s on one command, told once a stall. */
++/* journey360: the thread ids of walks on one command (other than a GUARD) for ms or more: J360_SAMPLE_WALKS
++ * (console/rehost/rehost_main.c) samples where their jobs are. */
++int cellSpurs_stuck_walks(unsigned long* tids, int max, unsigned long long ms)
++{
++    extern unsigned long long ps3_ms_now(void);
++    const unsigned long long now = ps3_ms_now();
++    int n = 0;
++    for (int i = 0; i < JC_WATCH_WALKS && n < max; i++) {
++        const unsigned long long c0 = s_jcw_walk[i].cmd_t0;
++        if (s_jcw_walk[i].t0 && c0 && now > c0 && now - c0 >= ms &&
++            !(s_jcw_walk[i].op == 7 && s_jcw_walk[i].ext == (7 | (1 << 3))))
++            tids[n++] = s_jcw_walk[i].tid;
++    }
++    return n;
++}
++
+ void cellSpurs_watch(void)
+ {
+     extern unsigned long long ps3_ms_now(void);
+@@ -3163,7 +3192,8 @@ void cellSpurs_watch(void)
+     const unsigned long long now = ps3_ms_now();
+     for (int i = 0; i < JC_WATCH_WALKS; i++) {
+         const unsigned long long t0 = s_jcw_walk[i].t0, c0 = s_jcw_walk[i].cmd_t0;
+-        if (t0 && c0 && now - c0 >= 3000 && told_t0[i] != c0) {
++        if (t0 && c0 && now - c0 >= 3000 && told_t0[i] != c0 &&
++            (s_jcw_walk[i].op != 7 || s_jcw_walk[i].ext != (7 | (1 << 3)) || getenv("J360_WATCH_GUARDS"))) {
+             told_t0[i] = c0;
+             static int said;
+             if (said++ < 16) jc_watch_state("a walk 3 s on one command");
+@@ -3260,6 +3290,19 @@ static struct {
+     int active;
+ } s_jobguards[MAX_JOBGUARDS];
+ 
++/* journey360: notifies and guard waits under one lock, a wait woken by each notify (jg_wait below). */
++static SRWLOCK s_jg_lock = SRWLOCK_INIT;
++static CONDITION_VARIABLE s_jg_wake = CONDITION_VARIABLE_INIT;
++/* journey360: set on a thread that walks chains and nothing else (jc_walker, jc_thread). There a GUARD waits until
++ * the PPU notifies it, however long that takes, as the PS3's SPUs wait; a walk on a PPU thread (SPURS_JC_SYNC) still
++ * gives up after 20 s, since the thread that would notify may be the one walking. */
++#if defined(_MSC_VER)
++static __declspec(thread) int t_jc_own_thread;
++#else
++static __thread int t_jc_own_thread;
++#endif
++static int jc_chain_shut(u32 jc_ea);
++
+ static int jg_find(u32 ea)
+ {
+     for (int i = 0; i < MAX_JOBGUARDS; i++)
+@@ -3316,11 +3359,14 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
+      * OBSERVED zero, which threw away any notify that arrived while the job
+      * was still running -- the title notified 6 times and the chain completed
+      * 2 laps, so the thread waiting on the other 4 completions never woke. */
++    AcquireSRWLockExclusive(&s_jg_lock);
+     s_jobguards[i].pending++;
+     { u32 remaining = (s_jobguards[i].pending >= s_jobguards[i].reset)
+                     ? 0u : s_jobguards[i].reset - s_jobguards[i].pending;
+       s_jobguards[i].count = remaining;
+       vm_write32(ea, remaining); }
++    WakeAllConditionVariable(&s_jg_wake);
++    ReleaseSRWLockExclusive(&s_jg_lock);
+     { static int _n = 0;
+       if (PS3_LOG_FIRST(_n, 8))
+           printf("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
+@@ -3334,8 +3380,10 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
+     u32 ea = (u32)guard_ea;
+     int i = jg_find(ea);
+     if (i < 0) return CELL_SPURS_TASK_ERROR_INVAL;
++    AcquireSRWLockExclusive(&s_jg_lock);
+     s_jobguards[i].count = s_jobguards[i].reset;
+     vm_write32(ea, s_jobguards[i].count);
++    ReleaseSRWLockExclusive(&s_jg_lock);
+     return CELL_OK;
+ }
+ 
+@@ -3343,11 +3391,37 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
+  * chain then gives up this pass rather than spinning the walker thread
+  * forever). An unknown guard opens immediately -- a chain guarded by something
+  * we never saw initialised must not deadlock the walker. */
+-static int jg_wait(u32 ea)
++static int jc_chain_shut(u32 jc_ea)
++{
++    for (int i = 0; i < MAX_JOBCHAINS; i++)
++        if (s_jobchains[i].jc_ea == jc_ea) return (int)__atomic_load_n(&s_jobchains[i].shut, __ATOMIC_SEQ_CST);
++    return 0;
++}
++static int jg_wait(u32 ea, u32 jc_ea)
+ {
+     int i = jg_find(ea);
+     if (i < 0) return 1;
++    if (t_jc_own_thread) {
++        /* journey360: the walk on a thread of its own waits for as long as the PPU takes. Journey runs three
++         * service-loop chains once each (ParticleRender, ParticleUpdate, Ribbons: GUARD, JOBLIST, SYNC, JOB, SYNC,
++         * FLUSH, RESET_PC to the GUARD) and notifies their guards each frame it draws particles; a walk that gave
++         * up after 20 s left the chain dead for the rest of the game. A ShutdownJobChain ends the wait. */
++        AcquireSRWLockExclusive(&s_jg_lock);
++        for (;;) {
++            if (s_jobguards[i].pending >= s_jobguards[i].reset) {
++                s_jobguards[i].pending -= s_jobguards[i].reset;
++                if (!s_jobguards[i].auto_reset) s_jobguards[i].reset = 0;
++                s_jobguards[i].count = s_jobguards[i].reset;
++                vm_write32(ea, s_jobguards[i].count);
++                ReleaseSRWLockExclusive(&s_jg_lock);
++                return 1;
++            }
++            if (jc_chain_shut(jc_ea)) { ReleaseSRWLockExclusive(&s_jg_lock); return 0; }
++            SleepConditionVariableSRW(&s_jg_wake, &s_jg_lock, 100u, 0);
++        }
++    }
+     for (int spin = 0; spin < 20000; spin++) {     /* ~20 s at 1 ms */
++        AcquireSRWLockExclusive(&s_jg_lock);
+         if (s_jobguards[i].pending >= s_jobguards[i].reset) {
+             /* Consume exactly one release worth of credits, so notifies that
+              * arrived during the previous lap still count. */
+@@ -3355,8 +3429,10 @@ static int jg_wait(u32 ea)
+             if (!s_jobguards[i].auto_reset) s_jobguards[i].reset = 0;
+             s_jobguards[i].count = s_jobguards[i].reset;
+             vm_write32(ea, s_jobguards[i].count);
++            ReleaseSRWLockExclusive(&s_jg_lock);
+             return 1;
+         }
++        ReleaseSRWLockExclusive(&s_jg_lock);
+ #ifdef _WIN32
+         Sleep(1);
+ #else
+@@ -3654,7 +3730,7 @@ static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t*
+         }
+         if (op == 7 && ext == (7 | (1 << 3))) {           /* GUARD */
+             u32 g_ea = (u32)(cmd & ~127ull);
+-            if (!jg_wait(g_ea)) return;                  /* still closed */
++            if (!jg_wait(g_ea, jc_ea)) return;           /* still closed, or the chain shut down */
+             pc += 8; continue;
+         }
+         /* forever360: JOBLIST (6). The command is the EA of a CellSpursJobList (SDK cell/spurs/job_chain.h: u32
+@@ -3701,6 +3777,7 @@ static DWORD WINAPI jc_thread(LPVOID p)
+ {
+     int slot = (int)(intptr_t)p;
+     ps3_thread_name("spurs jc %d", slot);
++    t_jc_own_thread = 1;   /* journey360: jg_wait */
+     /* TIMING PROBE (SPURS_JC_DELAY=ms): the real jm2 chain walker is async and
+      * picks up jobs as the PPU appends them + fills their descriptors. Our walk
+      * is one-shot; if it reads descriptors before the PPU populates the I/O
+@@ -3850,7 +3927,9 @@ static int jc_holds_sync_job(u32 entry_ea)
+         if (op == 7) {
+             const u32 ext = (u32)(cmd & 127);
+             if (ext == JC_END_EXT) { r = 0; break; }
+-            if (ext == (7 | (1 << 3))) { pc += 8; continue; }   /* GUARD */
++            /* journey360: a GUARD waits for a PPU thread's notify, which a walk on the running thread would block
++             * (Journey's particle chains: the main thread 20 s in each Run); the walker's thread takes it. */
++            if (ext == (7 | (1 << 3))) { r = 0; break; }  /* GUARD */
+             break;                                        /* RET, ABORT, other */
+         }
+         if (op == 4) break;                               /* CALL */
+@@ -3885,6 +3964,7 @@ static DWORD WINAPI jc_walker(LPVOID p)
+     unsigned at_hw = f360_thread_place_hw(10u);   /* F360_HW_CHAIN, first */
+ #endif
+     ps3_thread_name("spurs jc walker %d", i);
++    t_jc_own_thread = 1;   /* journey360: jg_wait */
+     { extern void spu_stack_track_self(void); spu_stack_track_self(); }
+     for (;;) {
+ #if defined(F360_XSDK)
+@@ -3990,6 +4070,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
+     for (int i = 0; i < MAX_JOBCHAINS; i++) {
+         if (s_jobchains[i].jc_ea != (u32)jc_ea) continue;
+         s_jobchains[i].run_count++;
++        __atomic_store_n(&s_jobchains[i].shut, 0, __ATOMIC_SEQ_CST);   /* journey360: jg_wait */
+         if (s_jobchains[i].run_count <= 3) {
+             printf("[cellSpurs] %s(jc=0x%08X) run#%d entry=0x%08X\n",
+                    who, (u32)jc_ea, s_jobchains[i].run_count, s_jobchains[i].entry_ea);
+@@ -4043,6 +4124,10 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
+     for (int i = 0; i < MAX_JOBCHAINS; i++) {
+         if (s_jobchains[i].jc_ea == (u32)jc_ea) {
+             s_jobchains[i].running = 0;   /* stop the walker; Join can now succeed */
++            __atomic_store_n(&s_jobchains[i].shut, 1, __ATOMIC_SEQ_CST);   /* journey360: a walk at a guard ends */
++            AcquireSRWLockExclusive(&s_jg_lock);
++            WakeAllConditionVariable(&s_jg_wake);
++            ReleaseSRWLockExclusive(&s_jg_lock);
+             return CELL_OK;
+         }
+     }
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 84a63708..52166e5c 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1270,6 +1270,9 @@ unsigned long long ps3_ms_now(void)
+ static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
+ static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acquire */
+ static int s_park_pass = 0;           /* this drain stopped on a self-JUMP park */
++/* journey360: the last drain pass ended held (1 park, 2 semaphore acquire, 3 report hold), 0 when it moved or stuck.
++ * cellGcm_fifo_recycle reads it from the guest's thread: a held walker is waiting, as the RSX does, not stalled. */
++static int s_walker_held = 0;
+ static int s_report_hold_pass = 0;    /* this drain stopped on a held GET_REPORT */
+ /* The park the walker is waiting on (0 = none), the `put` it saw there, and
+  * since when it has stood with that put: the jump-park grace in the walker. */
+@@ -2124,8 +2127,25 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+     *getoff = land;
+ }
+ 
++/* journey360: the words gcm_fifo_dump_around showed, read again ~200 ms later ([FIFOLATER]): rewritten with
++ * commands = the walker read ahead of the title; unchanged = something else wrote them. */
++static u32 s_later_off; static unsigned long long s_later_t;
++static void gcm_fifo_dump_later(void)
++{
++    extern unsigned long long ps3_ms_now(void);
++    if (!s_later_t || ps3_ms_now() < s_later_t) return;
++    s_later_t = 0;
++    for (int k = -20; k <= 8; k++) {
++        const u32 io = s_later_off + (u32)(k * 4), ea = gcm_io2ea(io);
++        if (ea) fprintf(stderr, "[FIFOLATER] %+3d io=%08X w=%08X\n", k, io, vm_read32(ea));
++    }
++    fprintf(stderr, "[FIFOLATER] now get=0x%08X put=0x%08X\n", s_fifo_getoff, vm_read32(GCM_CONTROL_GUEST_ADDR + 0));
++}
++
+ static void gcm_fifo_dump_around(u32 getoff)
+ {
++    { extern unsigned long long ps3_ms_now(void);
++      static int ln = 0; if (!s_later_t && PS3_LOG_FIRST(ln, 3)) { s_later_off = getoff; s_later_t = ps3_ms_now() + 200; } }
+     /* Only ever called on a recovery (bad branch, stuck get), and capped, so
+      * it no longer hides behind GCM_RECDBG: the words the walker stopped on
+      * are the one thing a run that wedged once in three can still tell us,
+@@ -2528,9 +2548,21 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live)
+         const u64 ts = gcm_report_timestamp();
+         const int main_mem = s_report_dma == 0xFEED0001u || s_report_dma == 0xBAD68000u;
+         { static int rn = 0; if (PS3_LOG_FIRST(rn, 6)) printf("[GET_REPORT] type=%u off=0x%X dma=0x%08X%c", v >> 24, off, s_report_dma, 10); }
++        /* GCM_REPORT_LOG=1: each distinct (type, offset, DMA) once (up to 64). */
++        { static int on = -1; if (on < 0) on = getenv("GCM_REPORT_LOG") ? 1 : 0;
++          if (on) { static u32 seen[64]; static int ns = 0; int k = 0;
++              for (; k < ns; k++) if (seen[k] == (v ^ s_report_dma)) break;
++              if (k == ns && ns < 64) { seen[ns++] = v ^ s_report_dma;
++                  fprintf(stderr, "[report-log] type=%u off=0x%06X dma=0x%08X get=0x%X\n", v >> 24, off, s_report_dma, s_fifo_getoff); } } }
+         if (main_mem) {
+-            /* CellGcmReportData, big-endian: u64 timer, u32 value, u32 padding. */
+-            const u32 rea = gcm_io2ea(off);
++            /* CellGcmReportData, big-endian: u64 timer, u32 value, u32 padding.
++             * CELL_GCM_CONTEXT_DMA_REPORT_LOCATION_MAIN's area is the IO block at 0x0E000000 the title maps for it
++             * (cellGcmGetReportDataAddressLocation(i, MAIN) = IO 0x0E000000 + i * 16; RPCS3's get_address adds the
++             * same base). Journey maps 1 MB there and its offsets are small (0x2010, 0x2040, ...): taken as plain IO
++             * offsets they landed in the command ring at 0x2000, and the walker later read the reports as
++             * commands ("FIFO CALL to unmapped IO" near the ring start, a resync, a lost fence). 0xFEED0001 is the
++             * host-buffer DMA: its offset is a plain IO offset. */
++            const u32 rea = gcm_io2ea(s_report_dma == 0xBAD68000u ? 0x0E000000u + off : off);
+             if (rea) {
+                 vm_write32(rea, (u32)(ts >> 32));
+                 vm_write32(rea + 4u, (u32)ts);
+@@ -3078,7 +3110,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+         }
+         if ((w & 3) == 2) {                    /* CALL: offset | 2 */
+             { u32 tgt = w & 0x1FFFFFFCu;
+-              if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
++              if (!gcm_io2ea(tgt)) { gcm_fifo_bad_branch("CALL", tgt, w); gcm_fifo_dump_around(s_fifo_getoff); gcm_fifo_resync_why("unmapped-CALL", &s_fifo_getoff, put); break; }
+               if (s_fm_on) fm_end('C', s_fifo_getoff, tgt);   /* forever360 (hw62) */
+               s_fifo_calloff = s_fifo_getoff + 4;
+               s_fifo_getoff  = tgt; }
+@@ -3562,7 +3594,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+      * ring start, and the resync dropped them: inFAMOUS 2 stopped presenting
+      * for good that way in about one New Marais run in five ("stuck-get" at a
+      * self-jump with no "jump-park" before it). */
++    gcm_fifo_dump_later();
+     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
++      __atomic_store_n(&s_walker_held, s_park_pass ? 1 : s_sema_blocked_pass ? 2 : s_report_hold_pass ? 3 : 0,
++                       __ATOMIC_RELEASE);
+       if (s_sema_blocked_pass || s_park_pass || s_report_hold_pass) {
+           stuck = 0; last = s_fifo_getoff;
+           s_sema_blocked_pass = 0; s_park_pass = 0; s_report_hold_pass = 0; }
+@@ -3728,18 +3763,21 @@ static void gcm_fifo_next_segment(u32 ctx)
+     if (s_gcm_kick_ev) SetEvent(s_gcm_kick_ev);          /* start the walker now */
+     /* The walker is a whole lap behind only if it is still inside the next
+      * segment. Bounded on no progress, like the recycle wait below. */
+-    int idle = 0;
++    /* journey360: a walker held at a park or acquire there is waiting, as the RSX does (libgcm's callback waits as
++     * long); only time without progress or a hold counts, and 60 s caps it. */
++    int idle = 0, spins = 0;
+     u32 last_get = s_fifo_getoff;
+-    while (s_fifo_getoff >= io_next && s_fifo_getoff < io_next + s_seg_size && idle < 2000) {
+-        Sleep(1);
++    while (s_fifo_getoff >= io_next && s_fifo_getoff < io_next + s_seg_size && idle < 2000 && spins < 60000) {
++        Sleep(1); spins++;
+         if (s_fifo_getoff != last_get) { last_get = s_fifo_getoff; idle = 0; }
++        else if (__atomic_load_n(&s_walker_held, __ATOMIC_ACQUIRE)) idle = 0;
+         else idle++;
+     }
+-    if (idle >= 2000) {
++    if (idle >= 2000 || spins >= 60000) {
+         static int warned = 0;
+         if (PS3_LOG_FIRST(warned, 4))
+-            printf("[cellGcmSys] fifo segment: walker stalled in the next segment (get=0x%08X)%c",
+-                   s_fifo_getoff, 10);
++            printf("[cellGcmSys] fifo segment: walker stalled in the next segment (get=0x%08X, %d ms)%c",
++                   s_fifo_getoff, spins, 10);
+     }
+     vm_write32(ctx + 0x0, next);
+     vm_write32(ctx + 0x8, next);
+@@ -3809,21 +3847,53 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
+     int spins = 0, idle = 0;
+     u32 last_get = s_fifo_getoff;
+     s_fifo_recycle_waiting = 1;
++    /* journey360: a walker held at a park, a semaphore acquire or a report hold is not "no progress": the RSX sits
++     * there until an SPU job or the PPU releases it, and the SDK's callback waits as long. Journey's SPU jobs patch
++     * the command buffer's parks; on the slow ppc64 test host one took over 2 s, the wait gave up, the title wrote
++     * from `begin` over commands the walker had not read, and the frame's fence in them never landed (main waited
++     * at 0x2D5848 for good). GCM_RECYCLE_HELD_WAIT=0: count held time as before. 60 s still caps the whole wait. */
++    static int held_wait = -1;
++    if (held_wait < 0) { const char* e = getenv("GCM_RECYCLE_HELD_WAIT"); held_wait = !(e && *e == '0'); }
++    int held_ms = 0;
+     while (io_begin != 0xFFFFFFFFu && s_fifo_back_jumps == back_jumps0 &&
+            idle < 2000 && spins < 60000) {
+         Sleep(1); spins++;
+         if (s_fifo_getoff != last_get) { last_get = s_fifo_getoff; idle = 0; }
++        else if (held_wait && __atomic_load_n(&s_walker_held, __ATOMIC_ACQUIRE)) {
++            idle = 0; held_ms++;
++            /* Held in the tail, well past the ring start: the start was consumed this lap, so the title may write
++             * there now -- the SDK's callback only keeps the RSX out of the region it is about to write. Journey parks
++             * the RSX on self-JUMPs at the end of a block that SPU jobs patch after the frame's guard notify, which
++             * the main thread sends only once this callback returns: waiting here for the jump back deadlocked both
++             * (60 s, then dropped commands). The walker takes the tail and the jump once the park is patched. */
++            if (held_ms >= 20 && s_fifo_getoff >= io_begin + 0x20000u) {
++                static int said = 0;
++                if (PS3_LOG_FIRST(said, 4))
++                    printf("[cellGcmSys] fifo recycle: walker parked in the tail (get=0x%08X); the ring start is free, "
++                           "not waiting for the jump back\n", s_fifo_getoff);
++                break;
++            }
++        }
+         else idle++;
+-        if (s_recdbg && spins % 1000 == 0)
+-            fprintf(stderr, "[REC~] %d ms: walker get=%08X put=%08X back_jumps=%u\n",
++        if (s_recdbg && spins % 1000 == 0) {
++            const u32 gea = gcm_io2ea(s_fifo_getoff);
++            fprintf(stderr, "[REC~] %d ms: walker get=%08X put=%08X back_jumps=%u held=%d word=%08X\n",
+                     spins, s_fifo_getoff, vm_read32(GCM_CONTROL_GUEST_ADDR + 0),
+-                    s_fifo_back_jumps);
++                    s_fifo_back_jumps, __atomic_load_n(&s_walker_held, __ATOMIC_ACQUIRE), gea ? vm_read32(gea) : 0u);
++            if (spins == 3000) gcm_fifo_dump_around(s_fifo_getoff);
++        }
+     }
+-    if (s_fifo_back_jumps == back_jumps0 && io_begin != 0xFFFFFFFFu) {
++    const int parked_early = held_wait && held_ms >= 20 && idle < 2000 && spins < 60000 &&
++                             s_fifo_back_jumps == back_jumps0;
++    if (s_fifo_back_jumps == back_jumps0 && io_begin != 0xFFFFFFFFu && !parked_early) {
+         static int warned = 0;
+         if (PS3_LOG_FIRST(warned, 4))
+-            printf("[cellGcmSys] fifo recycle: drain stalled (drained=0x%08X begin=0x%08X, %d ms)\n",
+-                   g_gcm_fifo_drained_ea, begin, spins);
++            printf("[cellGcmSys] fifo recycle: drain stalled (drained=0x%08X begin=0x%08X, %d ms, %d held)\n",
++                   g_gcm_fifo_drained_ea, begin, spins, held_ms);
++    } else if (held_ms >= 1000) {
++        static int said = 0;
++        if (PS3_LOG_FIRST(said, 4))
++            printf("[cellGcmSys] fifo recycle: waited %d ms on a held walker (get=0x%08X)\n", held_ms, s_fifo_getoff);
+     }
+ 
+     vm_write32(ctx_ea + 0x8, begin);                    /* recycle ring to base */
+@@ -4834,9 +4904,13 @@ void* cellGcmGetNotifyDataAddress(u32 index)
+  *
+  * It returns the timestamp, like cellGcmGetTimeStamp, whose body this is with
+  * a location the report table does not distinguish. */
++static u32 gcm_main_report_ea(u32 index);
+ u64 cellGcmGetTimeStampLocation(u32 index, u32 location)
+ {
+-    (void)location;
++    if (location == 1u) {   /* MAIN: the timestamp GET_REPORT stored in the title's report block */
++        const u32 ea = gcm_main_report_ea(index);
++        return ea ? ((u64)vm_read32(ea) << 32) | vm_read32(ea + 4u) : 0;
++    }
+ 
+     if (index >= CELL_GCM_MAX_REPORT_COUNT)
+         return 0;
+@@ -5204,11 +5278,26 @@ void cellGcmSortRemapEaIoAddress(void)
+     /* No-op: IO address remapping not required for recomp */
+ }
+ 
++/* CELL_GCM_LOCATION_MAIN (1) reports are the title's own memory: the IO block at 0x0E000000 it maps for them, 1 MB
++ * of 16-byte reports (libgcm: IO 0x0E000000 + index * 16; RPCS3 the same). NV4097_GET_REPORT with the
++ * REPORT_LOCATION_MAIN DMA writes there. 0 when the title mapped nothing there. Journey checks that its SPURS
++ * instance (0x18700400) lies within 1M reports of index 0 here, so an RSX report can raise the instance's workload
++ * flag; with the local table's address it printed "Spurs instance must be in rsx report memory for post
++ * processing." and turned its post-processing off. */
++static u32 gcm_main_report_ea(u32 index)
++{
++    return index < 0x100000u ? gcm_io2ea(0x0E000000u + index * 16u) : 0;
++}
++
+ /* Report data with location parameter */
+ CellGcmReportData* cellGcmGetReportDataAddressLocation(u32 index, u32 location)
+ {
+-    (void)location;  /* We only have one report area */
+-
++    if (location == 1u) {
++        const u32 ea = gcm_main_report_ea(index);
++        if (!ea) { static int n = 0; if (PS3_LOG_FIRST(n, 4))
++            printf("[cellGcmSys] WARNING: GetReportDataAddressLocation(%u, MAIN): IO 0x0E000000 is not mapped\n", index); }
++        return (CellGcmReportData*)(uintptr_t)ea;
++    }
+     if (index >= CELL_GCM_MAX_REPORT_COUNT) {
+         printf("[cellGcmSys] WARNING: GetReportDataAddressLocation index %u out of range\n", index);
+         return NULL;
+@@ -5219,7 +5308,10 @@ CellGcmReportData* cellGcmGetReportDataAddressLocation(u32 index, u32 location)
+ /* Get report value at index with location */
+ u32 cellGcmGetReportDataLocation(u32 index, u32 location)
+ {
+-    (void)location;
++    if (location == 1u) {
++        const u32 ea = gcm_main_report_ea(index);
++        return ea ? vm_read32(ea + 8u) : 0;
++    }
+ 
+     if (index >= CELL_GCM_MAX_REPORT_COUNT)
+         return 0;
+diff --git a/libs/video/rsx_shader_spirv.cpp b/libs/video/rsx_shader_spirv.cpp
+index 2a8cdfea..d443a1da 100644
+--- a/libs/video/rsx_shader_spirv.cpp
++++ b/libs/video/rsx_shader_spirv.cpp
+@@ -39,7 +39,9 @@
+ 
+ #include <mutex>
+ #include <string>
++#if !defined(F360_XSDK)
+ #include <thread>
++#endif
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -218,7 +220,12 @@ void cache_store(const std::string& path, const std::string& key,
+                  const std::vector<unsigned int>& spirv)
+ {
+     char suffix[48];
++#if defined(F360_XSDK)
++    static unsigned s_tmp;   /* journey360: the console's xsdk has no std::thread; the cache's lock is held here */
++    snprintf(suffix, sizeof suffix, ".%x.tmp", ++s_tmp);
++#else
+     snprintf(suffix, sizeof suffix, ".%zx.tmp", std::hash<std::thread::id>{}(std::this_thread::get_id()));
++#endif
+     const std::string tmp = path + suffix;
+     FILE* f = fopen(tmp.c_str(), "wb");
+     if (!f) return;
 diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
-index 07df8216..6a9fdde4 100644
+index 07df8216..46299950 100644
 --- a/runtime/ppu/ppu_fs.cpp
 +++ b/runtime/ppu/ppu_fs.cpp
-@@ -137,7 +137,47 @@ extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
+@@ -36,6 +36,7 @@ extern "C" void ydkj_host_bt(const char* tag);
+ #include <fcntl.h>
+ #ifdef _WIN32
+ #include <io.h>          /* open/close on MinGW */
++#include <windows.h>     /* Sleep (fs_rate_cap) */
+ #else
+ #include <unistd.h>
+ #endif
+@@ -137,7 +138,50 @@ extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
  
  /* Translate a guest path to a host path under ppu_vfs_root. Known PS3 mount
   * prefixes are stripped; the rest is appended to the root. */
@@ -39,6 +533,9 @@ index 07df8216..6a9fdde4 100644
 +    if (changed && access(path, F_OK) != 0 && o < cap) memcpy(path, tmp, o + 1);
 +}
 +
++/* journey360: the raw sys_fs layer's paths too (sys_fs_translate_path): the game's libc fopen goes there. */
++extern "C" void ps3_fatx_short_names(char* path, size_t cap) { fatx_short_names(path, cap); }
++
 +static void host_path_long(char* out, size_t cap, const char* guest);
  static void host_path(char* out, size_t cap, const char* guest)
 +{
@@ -50,7 +547,57 @@ index 07df8216..6a9fdde4 100644
  {
      const char* rel = guest;
      /* /dev_hdd0 overlays the installed game-update dir (a disc title patched to
-@@ -1090,6 +1130,110 @@ static void cellFsAioWrite(ppu_context* ctx)
+@@ -486,6 +530,33 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
+     p[len - 1] = p[len - 1];
+ }
+ 
++/* PS3_FS_READ_KBPS=<n>: cap file reads at n KB/s over all descriptors (a drive's rate). A testing knob for a slow host:
++ * the qemu test host runs SPU jobs slower against the PPU than a PS3 or the console does, and reads that land at
++ * once let a title queue work faster than its SPU side drains it. Off by default. */
++extern "C" unsigned long long ps3_ms_now(void);
++static void fs_rate_cap(size_t n)
++{
++    static long long s_rate = -1;   /* bytes a second; 0: off */
++    if (s_rate < 0) { const char* e = getenv("PS3_FS_READ_KBPS"); s_rate = e ? atoll(e) * 1024 : 0; }
++    if (!s_rate || !n) return;
++    static std::mutex s_lock;
++    static unsigned long long s_due;   /* ms: when the bytes read so far are due at the rate */
++    unsigned long long wake;
++    {
++        std::lock_guard<std::mutex> hold(s_lock);
++        const unsigned long long now = ps3_ms_now();
++        if (s_due < now) s_due = now;
++        s_due += (unsigned long long)n * 1000 / (unsigned long long)s_rate;
++        wake = s_due;
++    }
++    for (unsigned long long now = ps3_ms_now(); now < wake; now = ps3_ms_now()) {
++#if defined(_WIN32)
++        Sleep((unsigned)(wake - now));
++#else
++        usleep((useconds_t)((wake - now) * 1000));
++#endif
++    }
++}
+ static void cellFsRead(ppu_context* ctx)
+ {
+     int fd          = (int)(uint32_t)ctx->gpr[3];
+@@ -500,6 +571,7 @@ static void cellFsRead(ppu_context* ctx)
+     fs_prefault(buf, nbytes);
+     fs_set_dir(fd, f, 1);
+     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
++    fs_rate_cap(n);
+     { static int s_w = -1; static uint32_t s_wea;   /* forever360: F360_WATCH_EA, as spu_dma.h's */
+       if (s_w < 0) { const char* e = getenv("F360_WATCH_EA"); s_wea = e ? (uint32_t)strtoul(e, NULL, 16) : 0; s_w = s_wea != 0; }
+       if (s_w && s_wea - buf < n)
+@@ -1028,6 +1100,7 @@ static void cellFsAioRead(ppu_context* ctx)
+         const int64_t pos = (int64_t)HOST_FTELL64(f);
+         if (HOST_FSEEK64(f, offset) == 0)
+             n = fread(vm_base + buf, 1, (size_t)size, f);
++        fs_rate_cap(n);
+         { static int s_w = -1; static uint32_t s_wea;   /* forever360: F360_WATCH_EA */
+           if (s_w < 0) { const char* e = getenv("F360_WATCH_EA"); s_wea = e ? (uint32_t)strtoul(e, NULL, 16) : 0; s_w = s_wea != 0; }
+           if (s_w && s_wea - buf < n)
+@@ -1090,6 +1163,111 @@ static void cellFsAioWrite(ppu_context* ctx)
                                   (uint64_t)(int64_t)id, (uint64_t)n, 0, 0, 0, 0);
  }
  
@@ -128,6 +675,7 @@ index 07df8216..6a9fdde4 100644
 +        FS_SEEK64(f, (int64_t)st.pos, SEEK_SET);
 +        n = fread(vm_base + buf, 1, (size_t)want, f);
 +        FS_SEEK64(f, here, SEEK_SET);
++        fs_rate_cap(n);
 +        g_fd_dir[fd] = 0;
 +        st.pos += n;
 +    }
@@ -161,7 +709,7 @@ index 07df8216..6a9fdde4 100644
  extern "C" void ppu_fs_register(void)
  {
      ps3_hle_register_ctx(ps3_compute_nid("cellFsOpen"),     "cellFsOpen",     cellFsOpen);
-@@ -1122,6 +1266,14 @@ extern "C" void ppu_fs_register(void)
+@@ -1122,6 +1300,14 @@ extern "C" void ppu_fs_register(void)
                           "cellFsAllocateFileAreaWithoutZeroFill", cellFsAllocateFileAreaWithoutZeroFill);
      /* AIO by literal import NID -- ps3_compute_nid() of the friendly name does
       * not match the exported symbols. */
@@ -176,8 +724,171 @@ index 07df8216..6a9fdde4 100644
      ps3_hle_register_ctx(0xDB869F20u, "cellFsAioInit",   cellFsAioInit);
      ps3_hle_register_ctx(0x9F951810u, "cellFsAioFinish", cellFsAioFinish);
      ps3_hle_register_ctx(0xC1C507E7u, "cellFsAioRead",   cellFsAioRead);
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index a95827ee..64fd26f7 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -3598,8 +3598,11 @@ void spu_trace_pc(spu_context* ctx, uint32_t pc)
+  * lean way's checks (mfc_lean_fits, mfc_lean_put); anything else, or anything those turn down, goes the long way as
+  * before. DMA mode 1 only (spu_dma.h); F360_LEAN_CH=0: off.
+  * ===========================================================================*/
++_Atomic unsigned long long g_spu_count_ea_gets, g_spu_count_flag_puts;
++uint32_t g_spu_count_ea;
+ static int spu_lean_init(void)
+ {
++    { const char* c = getenv("SPU_DMA_COUNT_EA"); if (c && *c) g_spu_count_ea = (uint32_t)strtoul(c, 0, 16); }
+     int on = spu_dma_mode() >= 0;
+     const char* e = getenv("F360_LEAN_CH");
+     if (e && *e == '0') on = 0;
+@@ -3663,6 +3666,8 @@ static inline int spu_lean_lines_reserved(uint32_t ea, uint32_t size)
+ /* mfc_lean_put's copy, after its check: a line reserved since loses its reservation, as the long way's */
+ static inline void spu_lean_put_copy(spu_context* ctx, uint32_t lsa, uint32_t ea, uint32_t size)
+ {
++    spu_dma_smallput_log(ctx, "chan", 0x20, lsa, ea, size);
++    spu_dma_count_put(ctx, lsa, size);
+     if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, size);   /* hw56 */
+     memcpy(vm_base + ea, &ctx->ls[lsa], size);
+     const uint32_t a0 = ea & ~127u, a1 = (ea + size - 1u) & ~127u;
+@@ -3710,7 +3715,7 @@ static int spu_lean_list(spu_context* ctx, mfc_engine* eng, uint32_t cmd, uint32
+         const uint32_t sz = spu_ls_read32(ctx, el) & 0x7FFFu, eal = spu_ls_read32(ctx, el + 4u);
+         if (!sz) continue;
+         const uint32_t tl = (d & ~15u) | (eal & 15u);
+-        if (kind == 1u) { memcpy(&ctx->ls[tl], vm_base + eal, sz); spu_lean_note_get(ctx, eal, tl, sz); }
++        if (kind == 1u) { memcpy(&ctx->ls[tl], vm_base + eal, sz); spu_lean_note_get(ctx, eal, tl, sz); spu_dma_count_get(eal); }
+         else spu_lean_put_copy(ctx, tl, eal, sz);
+         d = (d & ~15u) + ((sz + 15u) & ~15u);
+     }
+@@ -3774,7 +3779,7 @@ static int spu_lean_wrch(spu_context* ctx, uint32_t channel, uint32_t v)
+         else if (!spu_lean_fresh(ctx, ea, lsa)) why = LD_REPEAT;
+         done = why < 0;
+         if (done) {
+-            if (kind == 1u) { memcpy(&ctx->ls[lsa], vm_base + ea, size); spu_lean_note_get(ctx, ea, lsa, size); }
++            if (kind == 1u) { memcpy(&ctx->ls[lsa], vm_base + ea, size); spu_lean_note_get(ctx, ea, lsa, size); spu_dma_count_get(ea); }
+             else spu_lean_put_copy(ctx, lsa, ea, size);
+             eng->tag_completed |= bit;
+         }
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 6d1815d0..75a1f4e4 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -180,6 +180,47 @@ static inline int mfc_is_fence(uint32_t cmd)
+  * Execute a single DMA transfer between local store and main memory.
+  * Returns 0 on success, -1 on error.
+  */
++/* SPU_DMA_COUNT_EA=<hex>: count GETs from exactly that EA (a job's code: one per run of the job); 1-byte PUTs of 01 are
++ * counted too (completion flags). Read by the host's once-a-second report. */
++extern _Atomic unsigned long long g_spu_count_ea_gets, g_spu_count_flag_puts;
++extern uint32_t g_spu_count_ea;   /* 0: off */
++static inline void spu_dma_count_get(uint32_t ea) { if (g_spu_count_ea && ea == g_spu_count_ea) g_spu_count_ea_gets++; }
++/* forever360: F360_WATCH_EA=<hex guest EA>: every SPU PUT covering it (hw13: who writes the textures the console's
++ * video memory never received). journey360: F360_WATCH_EA=<hex EA>:<hex length> watches a range (PUTs overlapping
++ * it), on the lean path as well as the long one. */
++static inline void spu_watch_put(const spu_context* spu, uint32_t lsa, uint32_t ea, uint32_t size)
++{
++    static int s_w = -1; static uint32_t s_wea, s_wlen; static unsigned s_wn;
++    if (s_w < 0) { const char* e = getenv("F360_WATCH_EA"); char* t = NULL;
++                   s_wea = e ? (uint32_t)strtoul(e, &t, 16) : 0;
++                   s_wlen = (t && *t == ':') ? (uint32_t)strtoul(t + 1, NULL, 16) : 1u;
++                   s_w = s_wea != 0; }
++    if (s_w && ea < s_wea + s_wlen && s_wea < ea + size && s_wn++ < 64) {
++        const uint32_t at = s_wea > ea ? s_wea : ea;
++        const uint8_t* q = &spu->ls[(lsa + (at - ea)) & SPU_LS_MASK];
++        fprintf(stderr, "[watch] SPU PUT img=%d pc=0x%05X lsa=0x%05X ea=0x%08X size=%u: %02X%02X%02X%02X%02X%02X%02X%02X\n",
++                spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, lsa, ea, size, q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
++    }
++}
++static inline void spu_dma_count_put(const spu_context* spu, uint32_t lsa, uint32_t size)
++{
++    if (g_spu_count_ea && size == 1 && spu->ls[lsa & SPU_LS_MASK] == 1) g_spu_count_flag_puts++;
++}
++/* SPU_DMA_SMALLPUT=1: log PUTs of 1..4 bytes with the bytes they carry (first 400) -- completion flags. Every copy
++ * path calls it: the long way, mfc_lean_cmd and the lean channel path. */
++static inline void spu_dma_smallput_log(const spu_context* spu, const char* path, uint32_t cmd, uint32_t lsa, uint32_t ea,
++                                        uint32_t size)
++{
++    static int s_sp = -1; if (s_sp < 0) s_sp = getenv("SPU_DMA_SMALLPUT") ? 1 : 0;
++    if (!s_sp || size > 4) return;
++    static int _n = 0, _n1 = 0;
++    if (size == 1 ? PS3_LOG_FIRST(_n1, 50000) : PS3_LOG_FIRST(_n, 400)) {
++        const uint8_t* ls = (const uint8_t*)spu->ls + (lsa & SPU_LS_MASK);
++        fprintf(stderr, "[smallput] %s img=%d cmd=0x%X lsa=0x%05X ea=0x%08X size=%u bytes %02X %02X %02X %02X\n", path,
++                (int)spu->image_id, cmd, lsa, ea, size, ls[0], size > 1 ? ls[1] : 0, size > 2 ? ls[2] : 0,
++                size > 3 ? ls[3] : 0);
++    }
++}
+ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                    uint32_t size, uint32_t cmd)
+ {
+@@ -253,6 +294,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                 fprintf(stderr, "[dma-range] %.0f B/s put, %.0f B/s get\n",
+                         s_put * 1000.0 / (now - s_t0), s_get * 1000.0 / (now - s_t0));
+                 s_put = s_get = 0; s_t0 = now; } } } }
++    /* SPU_DMA_ALL=<skip>:<count>: log every transfer after the first <skip>, <count> of them. */
++    { static long s_skip = -2, s_cnt; static _Atomic long s_seen;
++      if (s_skip == -2) { const char* e = getenv("SPU_DMA_ALL"); s_skip = -1;
++          if (e) { char* d; s_skip = strtol(e, &d, 0); s_cnt = *d == ':' ? strtol(d + 1, 0, 0) : 2000; } }
++      if (s_skip >= 0) { const long k = s_seen++;
++          if (k >= s_skip && k < s_skip + s_cnt)
++              fprintf(stderr, "[dma-all] #%ld spu=%p img=%d cmd=0x%X lsa=0x%05X ea=0x%08X size=%u tag=%u\n", k, (void*)spu,
++                      (int)spu->image_id, cmd, lsa, (uint32_t)ea, size, spu->mfc_tag & 31u); } }
++    if ((cmd & 0xF0) == 0x20) { spu_dma_smallput_log(spu, "long", cmd, lsa, (uint32_t)ea, size); spu_dma_count_put(spu, lsa, size); }
++    else if ((cmd & 0xF0) == 0x40) spu_dma_count_get((uint32_t)ea);
+     /* Malformed transfers are REJECTED, as the hardware MFC does. The rules
+      * are the ones the SDK's own dma.h asserts: a non-zero size, at most
+      * 16 KB, a multiple of 16 once >= 16 bytes, and LSA/EA sharing 16-byte
+@@ -693,17 +744,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+             extern void spu_lockline_unlock(void);
+             extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+             spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
+-            /* forever360: F360_WATCH_EA=<hex guest EA>: every SPU PUT covering it (hw13: who writes the textures
+-             * the console's video memory never received). */
+-            { static int s_w = -1; static uint32_t s_wea; static unsigned s_wn;
+-              if (s_w < 0) { const char* e = getenv("F360_WATCH_EA"); s_wea = e ? (uint32_t)strtoul(e, NULL, 16) : 0;
+-                             s_w = s_wea != 0; }
+-              if (s_w && s_wea - (uint32_t)ea < size && s_wn++ < 64) {
+-                  const uint8_t* q = (const uint8_t*)ls_ptr + (s_wea - (uint32_t)ea);
+-                  fprintf(stderr, "[watch] SPU PUT img=%d pc=0x%05X lsa=0x%05X ea=0x%08X size=%u: %02X%02X%02X%02X%02X%02X%02X%02X\n",
+-                          spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, lsa, (uint32_t)ea, size,
+-                          q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]);
+-              } }
++            spu_watch_put(spu, lsa, (uint32_t)ea, size);
+             { extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);   /* forever360 (hw56) */
+               if (g_spu_put_pre_hook) g_spu_put_pre_hook((uint32_t)ea, size); }
+             uint32_t a0 = (uint32_t)ea & ~127u;
+@@ -1098,6 +1139,7 @@ static inline int mfc_lean_put(spu_context* spu, uint32_t lsa, uint32_t ea, uint
+         if (spu_coh_is_reserved(a)) return 0;
+         if (a == a1) break;
+     }
++    spu_watch_put(spu, lsa, ea, size);
+     { extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);   /* forever360 (hw56) */
+       if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, size); }
+     memcpy(vm_base + ea, &spu->ls[lsa], size);
+@@ -1128,6 +1170,8 @@ static inline int mfc_lean_cmd(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+         mfc->tag_completed |= bit;
+         return 1;
+     }
++    if (kind == 2u) { spu_dma_smallput_log(spu, "lean", cmd, lsa, ea, size); spu_dma_count_put(spu, lsa, size); }
++    else spu_dma_count_get(ea);
+     if (spu->dma_npend) mfc_defer_flush(spu);   /* the held GETs land first, in their order */
+     if (kind == 1u) mfc_lean_get_copy(spu, lsa, ea, size);
+     else if (!mfc_lean_put(spu, lsa, ea, size)) return 0;
+@@ -1456,7 +1500,13 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+      * the repeats have also lasted SPU_DMA_REPEAT_SECS (default 30) of wall
+      * time. Below that, back off 1 ms per repeat rather than spinning. */
+     /* One thread-local object: every Darwin TLV access is a call, and this
+-     * runs on every MFC command. */
++     * runs on every MFC command.
++     * The ordering commands (MFC barrier, eieio, sync) move nothing: their EA, LSA and size are whatever the
++     * registers held, usually 0, so a task that orders its DMA after every chunk of work issues "the same
++     * transfer" all the time while its data GETs and PUTs take the lean path and never break the run. Journey's
++     * post-processing tasks (one MFC barrier per chunk, every frame) were slowed by the 1 ms back-off and then
++     * halted 30 s later, mid-frame, and the frame waited for them for good. Only transfers are counted. */
++    if (cmd != MFC_BARRIER_CMD && cmd != MFC_EIEIO_CMD && cmd != MFC_SYNC_CMD)
+     { static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
+ #define s_last_ea  t_rep.last_ea
+ #define s_last_lsa t_rep.last_lsa
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index d3a3686c..c324632a 100644
+index d3a3686c..eb3a00b3 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -62,7 +62,7 @@ uint64_t spu_workload_fingerprint(const void* data, size_t n)
@@ -189,6 +900,197 @@ index d3a3686c..c324632a 100644
  #endif
  
  typedef struct {
+@@ -108,6 +108,45 @@ void spu_workload_register(uint64_t fingerprint, spu_lifted_entry_fn fn,
+     spu_workload_register_img(fingerprint, fn, 0, name);
+ }
+ 
++/* journey360: lifted SPURS job binaries by their guest address too. A job descriptor names sizeBinary, and the
++ * dispatch fingerprints that many bytes from eaBinary; Journey builds some descriptors at run time with sizes the
++ * lifter can't see (the particle job 0x5EFD00 as 0x11D0 bytes, 0x5B0480 as 0x1D40, 0x5E9980 as 0x3750: each MISSed
++ * and was dropped, and the main thread waited at 0xF970C for the counter the last of them adds to, run51). The
++ * binaries sit in the EBOOT's read-only data, so a miss whose bytes start at a lifted binary's address runs it. */
++#define SPU_EA_ALIAS_MAX 512
++static struct { uint32_t ea; spu_lifted_entry_fn fn; int image_id; const char* name; } s_ea_alias[SPU_EA_ALIAS_MAX];
++static unsigned s_ea_alias_n;
++void spu_workload_alias_ea(uint32_t ea, spu_lifted_entry_fn fn, int image_id, const char* name)
++{
++    if (!fn || !ea) return;
++    for (unsigned i = 0; i < s_ea_alias_n; i++) if (s_ea_alias[i].ea == ea) return;
++    if (s_ea_alias_n >= SPU_EA_ALIAS_MAX) return;
++    s_ea_alias[s_ea_alias_n].ea = ea;
++    s_ea_alias[s_ea_alias_n].fn = fn;
++    s_ea_alias[s_ea_alias_n].image_id = image_id;
++    s_ea_alias[s_ea_alias_n].name = name;
++    s_ea_alias_n++;
++}
++static spu_lifted_entry_fn spu_workload_find_ea(const uint8_t* image, uint32_t size, uint64_t fp, int* image_id_out)
++{
++    extern uint8_t* vm_base;
++    const uintptr_t off = (uintptr_t)(image - vm_base);
++    if (!s_ea_alias_n || off >= 0x100000000ull) return NULL;
++    for (unsigned i = 0; i < s_ea_alias_n; i++) {
++        if (s_ea_alias[i].ea != (uint32_t)off) continue;
++        static unsigned said;
++        if (said < 16) {
++            said++;
++            fprintf(stderr, "[spurs-job] binary 0x%08X as 0x%X bytes (fp 0x%016llX): %s, image %d, by its address\n",
++                    (unsigned)off, size, (unsigned long long)fp, s_ea_alias[i].name ? s_ea_alias[i].name : "?",
++                    s_ea_alias[i].image_id);
++        }
++        if (image_id_out) *image_id_out = s_ea_alias[i].image_id;
++        return s_ea_alias[i].fn;
++    }
++    return NULL;
++}
++
+ spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint)
+ {
+     for (unsigned i = 0; i < s_registry_count; i++)
+@@ -1135,6 +1174,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+     int image_id = 0;
+     for (unsigned i = 0; i < s_registry_count; i++)
+         if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
++    if (!fn) fn = spu_workload_find_ea(image, image_size, fp, &image_id);   /* journey360 */
+     if (!fn) {
+         /* Capped: an unlifted job a title dispatches every frame (Tornado
+          * Outbreak's Wwise audio jobs) wrote 2 GB of these in three minutes,
+diff --git a/runtime/spu/spu_workload.h b/runtime/spu/spu_workload.h
+index 09c982f9..2345acd6 100644
+--- a/runtime/spu/spu_workload.h
++++ b/runtime/spu/spu_workload.h
+@@ -52,6 +52,10 @@ void spu_workload_register(uint64_t fingerprint, spu_lifted_entry_fn fn,
+ void spu_workload_register_img(uint64_t fingerprint, spu_lifted_entry_fn fn,
+                                int image_id, const char* name);
+ 
++/* journey360: a lifted SPURS job binary also by its guest address, for a dispatch whose sizeBinary differs from the
++ * sizes registered by fingerprint (spu_workload_dispatch_job). */
++void spu_workload_alias_ea(uint32_t ea, spu_lifted_entry_fn fn, int image_id, const char* name);
++
+ /* Look up a lifted entry by fingerprint; NULL if none registered. */
+ spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint);
+ 
+diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
+index 9d215b86..81a36734 100644
+--- a/runtime/spu/spurs_job.c
++++ b/runtime/spu/spurs_job.c
+@@ -133,6 +133,42 @@ const uint8_t* spurs_job_ls_for_handle(uint32_t handle)
+     if (!s_job_ls_valid || !handle || handle != g_spurs_job_ls_handle) return 0;
+     return s_job_ls;
+ }
++/* Which kernel-area blocks a JOBCRT Ver13 binary reaches with absolute
++ * addressing: bit 0 = 0x170, bit 1 = 0x1C0, bit 2 = 0x210. lqa/stqa are
++ * RI16 forms (9-bit opcode 0x061 / 0x041, address = I16 << 2). Scanned once
++ * per binary EA; SPURS_JOB_KAREA=all overlays every block (the old way). */
++static unsigned job_kernel_blocks(const uint8_t* ls, uint32_t ea_bin, uint32_t size_bin)
++{
++    /* Walker threads run jobs concurrently: claim a slot, publish ea last. */
++    static struct { uint32_t ea, size; unsigned mask; } cache[128];
++    static int n_claimed, all = -1;
++    if (all < 0) { const char* e = getenv("SPURS_JOB_KAREA"); all = e && strcmp(e, "all") == 0; }
++    if (all) return 7u;
++    int n = __atomic_load_n(&n_claimed, __ATOMIC_ACQUIRE);
++    if (n > 128) n = 128;
++    for (int i = 0; i < n; i++)
++        if (__atomic_load_n(&cache[i].ea, __ATOMIC_ACQUIRE) == ea_bin && cache[i].size == size_bin)
++            return cache[i].mask;
++    unsigned m = 0;
++    for (uint32_t o = 0; o + 4 <= size_bin; o += 4) {
++        const uint32_t w = ((uint32_t)ls[o] << 24) | ((uint32_t)ls[o + 1] << 16) | ((uint32_t)ls[o + 2] << 8) | ls[o + 3];
++        const uint32_t op = w >> 23;
++        if (op != 0x061u && op != 0x041u) continue;
++        const uint32_t a = ((w >> 7) & 0xFFFFu) << 2;
++        if (a >= 0x170 && a < 0x180) m |= 1u;
++        else if (a >= 0x1C0 && a < 0x1D0) m |= 2u;
++        else if (a >= 0x210 && a < 0x220) m |= 4u;
++    }
++    const int slot = __atomic_fetch_add(&n_claimed, 1, __ATOMIC_RELAXED);
++    if (slot < 128) {
++        cache[slot].size = size_bin; cache[slot].mask = m;
++        __atomic_store_n(&cache[slot].ea, ea_bin, __ATOMIC_RELEASE);
++        if (getenv("SPURS_JOB_KAREA_LOG"))
++            fprintf(stderr, "[spurs-job] binary 0x%08X: kernel-area blocks 0x%X\n", ea_bin, m);
++    }
++    return m;
++}
++
+ 
+ /* Last outbound mailbox posted by a finished job (see below). */
+ /* THREAD-LOCAL. A job's answer is read back by the completion event that
+@@ -240,10 +276,19 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+         uint32_t sz  = (uint32_t)(e >> 32);
+         uint32_t eal = (uint32_t)e;
+         if (!sz || !eal) continue;
+-        if (p + sz > SPU_LS_SIZE) break;
+-        cache_ls[i] = p;
+-        memcpy(ls + p, vm_base + eal, sz);
+-        p += ALIGN1024(sz);
++        /* journey360: the whole 128-byte lines the entry touches, the buffer starting at the same offset in its line
++         * as the data in main memory. Journey's cloth job (0x594280) reads a count at cacheBuffer[0]+0x140 of a
++         * 0x140-byte entry: the word after the entry in main memory (0 there, so it skips a loop); a copy of exactly
++         * sz left stale store there (0xDEADBEEF, another job's stack paint) and the job looped 3.7 billion times.
++         * SPURS_JOB_CACHE_LINES=0: exactly sz bytes, as before. */
++        static int lines = -1;
++        if (lines < 0) { const char* le = getenv("SPURS_JOB_CACHE_LINES"); lines = !(le && *le == '0'); }
++        const uint32_t lead = lines ? (eal & 127u) : 0u;
++        const uint32_t span = lines ? ((lead + sz + 127u) & ~127u) : sz;
++        if (p + span > SPU_LS_SIZE) break;
++        cache_ls[i] = p + lead;
++        memcpy(ls + p, vm_base + (eal - lead), span);
++        p += ALIGN1024(span);
+     }
+ 
+     /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
+@@ -270,6 +315,20 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+         fprintf(stderr, "[spurs-job] job 0x%08X: WARNING regions reach 0x%X, "
+                         "past the context at 0x%X\n", job_ea, p, ctx_ls);
+     memcpy(ls + desc_ls, vm_base + job_ea, dsz);
++    /* journey360: jobType bit 1 (CELL_SPURS_JOB_TYPE_MEMORY_CHECK) off in the job's copy of its descriptor. The job's
++     * crt reads that bit there and, when set, writes a 0xDEADBEEF guard word after every buffer (at its address +
++     * align16(size)) and checks them afterwards. Journey's cloth job (0x594280, jobType 0x02) reads a loop count 16
++     * bytes past its 0x140-byte cacheBuffer[0], on that guard: 3.7 billion turns, the chain and the frame stalled for
++     * good (test host run55-64). The game doesn't stall on a PS3, so the retail job manager can't arm the check this
++     * way. SPURS_JOB_MEMCHECK=1 leaves the bit as the descriptor has it. */
++    { static int memcheck = -1;
++      if (memcheck < 0) { const char* me = getenv("SPURS_JOB_MEMCHECK"); memcheck = me && *me == '1'; }
++      if (!memcheck && dsz > JH_JOB_TYPE && (ls[desc_ls + JH_JOB_TYPE] & 0x02u)) {
++          static int said;
++          if (said++ < 4) fprintf(stderr, "[spurs-job] job 0x%08X: memory check (jobType 0x%02X) off\n", job_ea,
++                                  ls[desc_ls + JH_JOB_TYPE]);
++          ls[desc_ls + JH_JOB_TYPE] &= (uint8_t)~0x02u;
++      } }
+ 
+     ls32(ls, ctx_ls + JC_IO_BUFFER, io_ls);
+     for (int i = 0; i < 4; i++)
+@@ -288,14 +347,22 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+      * 0x210, a trace-enable byte at 0x175. On hardware the kernel owns
+      * 0x100-0x2FF; here the job is loaded at 0, so those reads returned the
+      * job's own instruction words and it indexed per-SPU tables with an opcode
+-     * and halted. The lifted code never reads those bytes as data, so overlay
+-     * the kernel's view: SPU 0, our DMA tag, tracing off. */
++     * and halted. So overlay the kernel's view: SPU 0, our DMA tag, tracing
++     * off -- but only the 16-byte blocks this binary itself reaches with an
++     * absolute load or store (lqa/stqa). Other jobs keep their own code and
++     * data there: Journey's crt is the same Ver13, yet 48 of its 49 jobs
++     * never address the kernel area, and its cloth job 0x587C00 keeps a jump
++     * table at 0x1FC-0x213 (read PC-relative); clearing 0x210 sent its last
++     * case to a STOP and the chain (and the frame) stalled for good. */
+     if (jm_iface) {
+-        memset(ls + 0x170, 0, 0x10);
+-        memset(ls + 0x1C0, 0, 0x10);
+-        ls32(ls, 0x1C8, g_spurs_job_spu_num);
+-        ls32(ls, 0x1CC, JOB_DMA_TAG);
+-        memset(ls + 0x210, 0, 0x10);
++        const unsigned m = job_kernel_blocks(ls, ea_bin, size_bin);
++        if (m & 1u) memset(ls + 0x170, 0, 0x10);
++        if (m & 2u) {
++            memset(ls + 0x1C0, 0, 0x10);
++            ls32(ls, 0x1C8, g_spurs_job_spu_num);
++            ls32(ls, 0x1CC, JOB_DMA_TAG);
++        }
++        if (m & 4u) memset(ls + 0x210, 0, 0x10);
+     }
+     ls32(ls, ctx_ls + JC_SIZE_JOB_DESC,
+          ((dsz == 64 ? 0u : (dsz / 128u) & 0xFu) << 28) | jm_iface);
 diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
 index 818450aa..547b75a6 100644
 --- a/runtime/syscalls/lv2_register.c
@@ -211,6 +1113,19 @@ index 818450aa..547b75a6 100644
                            lr = ((lr>>24)&0xFF)|((lr>>8)&0xFF00)|((lr<<8)&0xFF0000)|((lr<<24)&0xFF000000);
                            fprintf(stderr, " %08X", lr); sp = nsp;
                        }
+diff --git a/runtime/syscalls/sys_fs.c b/runtime/syscalls/sys_fs.c
+index 457a9480..7df3f025 100644
+--- a/runtime/syscalls/sys_fs.c
++++ b/runtime/syscalls/sys_fs.c
+@@ -317,6 +317,8 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
+             snprintf(host_path, (size_t)host_path_size, "%s", alt2);
+     }
+     ps3_vfs_ps3game_fallback(host_path, (size_t)host_path_size);
++    { extern void ps3_fatx_short_names(char* path, size_t cap);   /* journey360: ppu_fs.cpp, FATX's 42-char names */
++      ps3_fatx_short_names(host_path, (size_t)host_path_size); }
+ }
+ 
+ /* ---------------------------------------------------------------------------
 diff --git a/tools/spu_program_pipeline.py b/tools/spu_program_pipeline.py
 index 36cbc240..8e789fdd 100644
 --- a/tools/spu_program_pipeline.py

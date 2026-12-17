@@ -2,9 +2,120 @@
 
 Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROBE=<hex>,...` (console/rehost/rehost.c,
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
-`tools/xsdk/build_console.sh linux64 f360`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
+`tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
-## Round 1 (2026-12-16): where it stops
+## Round 3 (2026-12-17): past ~630 frames
+
+Round 2's stop at ~630 flips was several separate holds, fixed in turn (runs 55-90):
+
+1. **Cloth job 0x594280 looped 3.7 billion times.** The frame waits in `0x2C1C8` (counter `obj+0x46FE00`) on the
+   Cloth system `0x1083F700` (chain `0x10CAF300`); its JOBLIST job `0x10C95D00` (image 6) read a loop count at
+   cacheBuffer[0]+0x140, just past that 0x140-byte cache buffer, and found `0xDEADBEEF`. Journey's job descriptors
+   carry jobType 0x02 (CELL_SPURS_JOB_TYPE_MEMORY_CHECK); the job's crt then paints a guard word after every buffer
+   (`0x2930`) and checks it later. spurs_job.c clears that bit in the job's copy of its descriptor
+   (`SPURS_JOB_MEMCHECK=1` keeps it), and fills cache buffers by whole 128-byte lines from main memory
+   (`SPURS_JOB_CACHE_LINES=0`: exact size), so the word after the buffer is main memory's (0: the loop is skipped).
+2. **Cloth job 0x587C00 hit a STOP.** All 49 Journey jobs use the "JOBCRT Ver13" crt, for which ps3recomp overlaid
+   the SPURS kernel's view on LS 0x170/0x1C0/0x210 (for Twisted Metal's crt, which reads them with lqa). 0x587C00
+   keeps a PC-relative jump table at 0x1FC-0x213; the cleared 0x210 sent case 5 to the `stop 0x98C` at 0x1FC. Now a
+   16-byte block is overlaid only if the binary itself addresses it with lqa/stqa (scanned once per binary,
+   `SPURS_JOB_KAREA=all` for the old way, `SPURS_JOB_KAREA_LOG=1` lists them): in Journey only 0x581C80 (0x170,
+   0x1C0; it also reads 0x1E0, not overlaid).
+3. **The FIFO lost commands at the ring wrap.** Main waited at `0x2D5848` (in `0x2D573C`, a fence object: `+0x18`
+   fence value whose low 2 bits pick a counter in the table at `0xEAE674`, `+0x1C` in-flight flag) for a label that
+   never moved. Journey ends command blocks in self-JUMP parks that SPU jobs patch after the frame's guard notify.
+   At the ring wrap `cellGcm_fifo_recycle` waited for the walker to take the jump back, gave up after 2 s without
+   progress, and the title wrote over the tail the walker had not read: later "FIFO CALL/JUMP to unmapped IO"
+   near the ring start, a resync, and the fence was gone. Fixes in cellGcmSys.c: a walker held at a park, an
+   acquire or a report hold (`s_walker_held`) counts as waiting, not stalled; at the wrap a walker parked in the
+   tail lets the title go on (libgcm's callback only keeps the RSX out of the region it writes next), and
+   `GCM_FIFO_SEGMENT`'s page change waits on a held walker too.
+
+4. **The scarf's cloth went NaN.** `SOUND ERROR: Invalid sound volume nan for Cape-End_L` (Cape-Middle_L,
+   Cape-Middle-Remote_L) every frame once the Cloth chain ran (runs 68-76). With the Cloth chain's five images
+   (binaries 0x581C80, 0x587C00, 0x58A300, 0x58D280, 0x594280) built with the SPU's exact float forms there are none
+   (runs 77-80): the approximate forms (IEEE, no SPU saturation) make Inf/NaN there. build_console.sh builds them
+   exact by default (`J360_SPU_EXACT_JOBS`, CMake: a list of image directories; set it empty for none).
+5. **RSX reports were written into the command ring.** The words the walker kept tripping on near the ring start
+   (records `{0x442, 0x1DE01D2E, 0xFFFF, 0}` at a 0x30 stride from io 0x2000; unchanged when re-read 200 ms later,
+   no SPU PUT there) were ZCULL reports: Journey sets the report DMA to CELL_GCM_CONTEXT_DMA_REPORT_LOCATION_MAIN
+   (0xBAD68000) and reports at offsets 0x2010, 0x2040, ... GET_REPORT took those as plain IO offsets, i.e. the
+   command ring at io 0. The MAIN report area is IO 0x0E000000 + offset (libgcm, RPCS3), the 1 MB block Journey maps
+   there (ea 0x18700000). cellGcmSys.c now adds that base for 0xBAD68000 (0xFEED0001 stays a plain IO offset).
+6. **Post-processing was off.** "Spurs instance must be in rsx report memory for post processing." (3 every 10 s):
+   at start (0x2E4A80) Journey checks its SPURS instance against `cellGcmGetReportDataAddressLocation(0, MAIN)`
+   (index < 1M) so an RSX report can raise the instance's workload flag (spurs+0x60: a 16-byte report leaves 0 in
+   the flag word, the SPURS HLE's poll then runs the receiver workload). The getter ignored the location and gave
+   the local table's address. `cellGcmGetReportDataAddressLocation` / `cellGcmGetReportDataLocation` /
+   `cellGcmGetTimeStampLocation` with CELL_GCM_LOCATION_MAIN now read IO 0x0E000000 + index * 16.
+7. **The post-processing tasks were halted as runaway DMA.** With post-processing on, frames sometimes stopped
+   (runs 81, 82, 88): the worker thread at `0x7A75C` waits in `0x481E5C` for `struct+0x2C` (struct `0x101DCA98`),
+   which the last of the five tasks of taskset `0x101DCB00` (image 415108859, barrier `0x101DE400`) sets with a
+   PUTLLC; the tasks had been stopped by "256 identical transfers to ea=0x00000000 -- halting the SPU". Their code
+   issues an MFC barrier (cmd 0xC0, EA/LSA/size 0) after each chunk (`0x3FD0`); the repeat watchdog in spu_dma.h
+   counted those as one transfer repeated (their data DMA goes the lean way and never broke the run), slept 1 ms
+   per barrier past 256 and halted the task 30 s later. MFC barrier/eieio/sync are no longer counted.
+
+Result (run 90, 600 s): 671 flips and still drawing (slowly: qemu runs the lifted SPU code too), no halted task,
+no bad FIFO word, no NaN, no SPURS warning. The candidate console build (this state) is staged in E:\Apps\journey360.
+Open: job binary 0x5D3100 (image 38, chain 0x1595B180) stops on its assertion (`heqi` at 0x1D54, r3 = 0x7FC00014)
+from about a minute in, as in every run since round 2; the chain goes on (`[spurs-job] ... a job's assertion
+(hw68)`). Exact SPU floats for it change nothing (run 91: 4 by 70 s, as run 90).
+
+Other things seen in these runs:
+- Job 0x581C80 prints through spu_printf (event port 1, reply by mailbox); `sys_spu_thread_write_spu_mb` finds no
+  thread 0 and the text is not shown.
+
+Diagnostics added: `J360_SAMPLE_WALKS=1` (SIGUSR2-samples each chain walk stuck 5 s or more, `[sample] tid`),
+`F360_PROBE=2D573C` (fence waits: object, fence, flag, caller), `GCM_RECDBG=1` now also prints the walker's hold
+kind and word at `get` during a recycle wait, `F360_WATCH_EA=<ea>:<len>` watches SPU PUTs into a range (the ring's
+park patches are PM image 117 writing a NOP word over a self-JUMP), and a bad FIFO branch dumps the run-up and
+re-reads the same words 200 ms later (`[FIFOLATER]`), `GCM_REPORT_LOG=1` lists each distinct GET_REPORT (type,
+offset, DMA) once, and the PUT watch covers lean PUTs too (`F360_ATOM_WATCH` for PUTLLC). `GCM_FIFO_SEGMENT=0x8000` (libgcm's 32 KB pages) also
+works; the default ring is used.
+
+## Round 2 (2026-12-16): past the startup load
+
+Run results are on the test host (`work/run/runNN/rehost.log`). It now reaches ~610-630 flips, then stops (below).
+
+Fixed this round, in the order the runs hit them:
+- **Guarded job chains blocked the main thread 20 s each.** Journey has 9 service-loop chains (ParticleRender,
+  ParticleUpdate, Ribbons, FluidSim, SandTex, Cloth, VoxelUpdate, DuneBarn2, ModuleWorkload), each started once with
+  a GUARD (op 7, ext 0x0F) that the PPU notifies every frame (cellSpursJobGuardNotify). `SPURS_JC_SYNC` walked them
+  on the PPU and timed out at each guard. Now `SPURS_JC_ASYNC=1` (f360_defaults.h): each chain walks on its own
+  thread, a guard waits on a condition variable until notified or the chain is shut down (cellSpurs.c `jg_wait`),
+  and `jc_holds_sync_job` stops at a GUARD.
+- **Credits.txt fopen failed** (fault at `0x321B34`): sys_fs resolved paths against `.`; `g_sys_fs_root` is now the
+  game root (rehost_main.c).
+- **Round 1's heap exhaustion and the texture release flags were a consequence** of GCM's jump-park resync: the PPU
+  leaves self-JUMP holes in the command buffer that SPU jobs patch later; skipping them after 50 ms reused
+  descriptors (malformed 16 KB DMAs from PM image 117, PUTs to EA 0) and corrupted the loader's tree.
+  `GCM_PARK_GRACE_MS` is effectively infinite now; the RSX waits as the real one does. `PS3_FS_READ_KBPS` is not
+  needed any more.
+- **A missed `lis`/`addi` rebase** (fault at `0x59D88`, `lvx` from `0x59430`): `vmaddfp v3,...` counted as a use of
+  r3. rebase_text_consts counts only GPR fields now (585 pairs moved, was 556).
+- **Chain jobs dropped as unknown**: Journey builds some job descriptors at run time with other `sizeBinary` values
+  than the ones the lift fingerprinted (0x5EFD00 as 0x11D0 bytes, 0x5B0480 as 0x1D40, 0x5E9980 as 0x3750, 0x5E2E00
+  as 0x29C0, 0x5CA480 as 0x26C0). spu_workload.c `spu_workload_alias_ea` dispatches a missed fingerprint by the
+  binary's address; lift_spu_jobs.py emits one alias per job.
+- **FATX names at run time**: sys_fs_translate_path ends in `ps3_fatx_short_names` (ppu_fs.cpp), so the shortened
+  sound stream names are found through every path.
+
+Console build: glslang + SPIRV-Tools-opt for xsdk (`tools/xsdk/build_glslang.sh`: SPIRV-Tools' two static libs
+installed by hand with a package config, PCH off because record_forms.py can't wrap it). Journey has no PC build to
+make a shader pack, so `shader_pack_xsdk.c` compiles each program on the console (`j360_glslang_to_spirv`, ps3recomp's
+rsx_shader_spirv.cpp under other names), caching SPIR-V in `cache/spirv` and vulkan4xenon's Xenos containers in
+`cache/xsc-<version>` beside the XEX. The pack and bundle are used only if `work/shaders/console` has them.
+
+Diagnostics added: `J360_SAMPLE_MAIN=1` (main thread's guest PC/LR/back chain each second; symbolize host addresses
+with work/wsl_sym.sh), `J360_PEEK=addr[:words],...` (guest words each 10 s), `J360_WATCH_GUARDS=1` (the chain watch
+also lists walks parked at a guard, with the next 4 commands).
+
+### Where it stopped
+
+At ~630 flips: resolved in round 3 (above).
+
+## Round 1 (2026-12-16): where it stopped (resolved in round 2: GCM park skip)
 
 The startup load fills the game's 73 MB MspaceAllocator container (0x4900000 at `*0x9D81E0`) and Malloc fails
 (`ERROR in MspaceAllocator::Malloc(): Not enough space`). Crashes after that are consequences: null buffers, SPU

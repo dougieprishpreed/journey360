@@ -41,11 +41,14 @@ output fix) and rebuilds it.
 
 ## 4. Build
 
-    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_console.sh xsdk f360
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_console.sh xsdk
+
+It writes `/opt/journey360-xsdk/build-xsdk/default.xex`. Put it in the `journey360` folder 360convert made. The
+console keeps its compiled shaders in a `cache` folder there, so the first run of each scene is slower than later ones.
 
 The test host build (`linux64`) runs on PowerPC Linux under qemu:
 
-    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_console.sh linux64 f360
+    wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/build_console.sh linux64
     wsl.exe -d CTR360-XSDK --exec bash /mnt/<path>/journey360/tools/xsdk/run_rehost.sh <run name> <seconds>
 
 ## The 360convert folder
