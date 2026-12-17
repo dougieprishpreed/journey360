@@ -768,10 +768,10 @@ index a95827ee..64fd26f7 100644
              eng->tag_completed |= bit;
          }
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 6d1815d0..75a1f4e4 100644
+index 6d1815d0..affb5a5c 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
-@@ -180,6 +180,47 @@ static inline int mfc_is_fence(uint32_t cmd)
+@@ -180,6 +180,68 @@ static inline int mfc_is_fence(uint32_t cmd)
   * Execute a single DMA transfer between local store and main memory.
   * Returns 0 on success, -1 on error.
   */
@@ -790,6 +790,27 @@ index 6d1815d0..75a1f4e4 100644
 +                   s_wea = e ? (uint32_t)strtoul(e, &t, 16) : 0;
 +                   s_wlen = (t && *t == ':') ? (uint32_t)strtoul(t + 1, NULL, 16) : 1u;
 +                   s_w = s_wea != 0; }
++    /* journey360: F360_NAN_PUTS=1: each image's PUTs that carry the host's default NaN (0x7FC00000 or 0xFFC00000: what the
++     * host's float ops make, never the SPU's; any exponent-255 word also matched white texels): the first 3 an image, then
++     * a count every 64. Approximate floats (SPU_VMX_APPROX_FLOAT) turn the SPU's saturating x/0 into inf and then NaN
++     * (Journey's sand jobs, round 4). */
++    static int s_nan = -1;
++    if (s_nan < 0) s_nan = getenv("F360_NAN_PUTS") != NULL;
++    if (s_nan && size >= 4u && !(lsa & 3u)) {
++        uint32_t nn = 0, first = 0;
++        for (uint32_t o = 0; o + 4u <= size; o += 4u) {
++            const uint8_t* q = &spu->ls[(lsa + o) & SPU_LS_MASK];
++            const uint32_t w = (uint32_t)q[0] << 24 | (uint32_t)q[1] << 16 | (uint32_t)q[2] << 8 | q[3];
++            if ((w & 0x7FFFFFFFu) == 0x7FC00000u) { if (!nn++) first = o; }
++        }
++        if (nn) {
++            static volatile unsigned s_nimg[256];
++            const unsigned k = __atomic_add_fetch(&s_nimg[(unsigned)spu->image_id & 255u], 1u, __ATOMIC_RELAXED);
++            if (k <= 3u || !(k & 63u))
++                fprintf(stderr, "[nan-put] img=%d PUT #%u with NaN: ea=0x%08X size=%u, %u NaN words, first at +0x%X\n",
++                        spu->image_id, k, ea, size, nn, first);
++        }
++    }
 +    if (s_w && ea < s_wea + s_wlen && s_wea < ea + size && s_wn++ < 64) {
 +        const uint32_t at = s_wea > ea ? s_wea : ea;
 +        const uint8_t* q = &spu->ls[(lsa + (at - ea)) & SPU_LS_MASK];
@@ -819,7 +840,7 @@ index 6d1815d0..75a1f4e4 100644
  static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                     uint32_t size, uint32_t cmd)
  {
-@@ -253,6 +294,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -253,6 +315,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                  fprintf(stderr, "[dma-range] %.0f B/s put, %.0f B/s get\n",
                          s_put * 1000.0 / (now - s_t0), s_get * 1000.0 / (now - s_t0));
                  s_put = s_get = 0; s_t0 = now; } } } }
@@ -836,7 +857,7 @@ index 6d1815d0..75a1f4e4 100644
      /* Malformed transfers are REJECTED, as the hardware MFC does. The rules
       * are the ones the SDK's own dma.h asserts: a non-zero size, at most
       * 16 KB, a multiple of 16 once >= 16 bytes, and LSA/EA sharing 16-byte
-@@ -693,17 +744,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -693,17 +765,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
              extern void spu_lockline_unlock(void);
              extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
              spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
@@ -855,7 +876,7 @@ index 6d1815d0..75a1f4e4 100644
              { extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);   /* forever360 (hw56) */
                if (g_spu_put_pre_hook) g_spu_put_pre_hook((uint32_t)ea, size); }
              uint32_t a0 = (uint32_t)ea & ~127u;
-@@ -1098,6 +1139,7 @@ static inline int mfc_lean_put(spu_context* spu, uint32_t lsa, uint32_t ea, uint
+@@ -1098,6 +1160,7 @@ static inline int mfc_lean_put(spu_context* spu, uint32_t lsa, uint32_t ea, uint
          if (spu_coh_is_reserved(a)) return 0;
          if (a == a1) break;
      }
@@ -863,7 +884,7 @@ index 6d1815d0..75a1f4e4 100644
      { extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);   /* forever360 (hw56) */
        if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, size); }
      memcpy(vm_base + ea, &spu->ls[lsa], size);
-@@ -1128,6 +1170,8 @@ static inline int mfc_lean_cmd(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+@@ -1128,6 +1191,8 @@ static inline int mfc_lean_cmd(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
          mfc->tag_completed |= bit;
          return 1;
      }
@@ -872,7 +893,7 @@ index 6d1815d0..75a1f4e4 100644
      if (spu->dma_npend) mfc_defer_flush(spu);   /* the held GETs land first, in their order */
      if (kind == 1u) mfc_lean_get_copy(spu, lsa, ea, size);
      else if (!mfc_lean_put(spu, lsa, ea, size)) return 0;
-@@ -1456,7 +1500,13 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+@@ -1456,7 +1521,13 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
       * the repeats have also lasted SPU_DMA_REPEAT_SECS (default 30) of wall
       * time. Below that, back off 1 ms per repeat rather than spinning. */
      /* One thread-local object: every Darwin TLV access is a call, and this
@@ -970,7 +991,7 @@ index 09c982f9..2345acd6 100644
  spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint);
  
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9d215b86..81a36734 100644
+index 9d215b86..500ce4c6 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -133,6 +133,42 @@ const uint8_t* spurs_job_ls_for_handle(uint32_t handle)
@@ -1091,6 +1112,76 @@ index 9d215b86..81a36734 100644
      }
      ls32(ls, ctx_ls + JC_SIZE_JOB_DESC,
           ((dsz == 64 ? 0u : (dsz / 128u) & 0xFu) << 28) | jm_iface);
+@@ -401,6 +468,15 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+     ctxp->gpr[0]._u32[0] = 0x3FF00u;                   /* SPU_JOB_RETURN_LS */
+     ctxp->gpr[3]._u32[0] = ctx_ls;                     /* CellSpursJobContext2* */
+     ctxp->gpr[4]._u32[0] = desc_ls;                    /* CellSpursJob256*      */
++    /* journey360: SPURS_JOB_ASSERT_LS=<image id>: keep the store as that image's jobs start; the first 3 of them that
++     * stop on their assertion write it and the store at the stop to ls_assert_<n>_{start,end}.bin in the run folder. */
++    static SPURS_JOB_TLS uint8_t* s_ls_start;
++    static int ls_img = -2;
++    if (ls_img == -2) { const char* e = getenv("SPURS_JOB_ASSERT_LS"); ls_img = e ? atoi(e) : -1; }
++    if (ls_img == image_id) {
++        if (!s_ls_start) s_ls_start = (uint8_t*)malloc(SPU_LS_SIZE);
++        if (s_ls_start) memcpy(s_ls_start, ls, SPU_LS_SIZE);
++    }
+ 
+     { static int _n = 0;
+       if (PS3_LOG_FIRST(_n, 4))
+@@ -425,6 +501,53 @@ static int spu_run_spurs_job_once(spu_lifted_entry_fn entry, int image_id,
+     ctxp->status = SPU_STATUS_RUNNING;   /* forever360 (hw68): a halt below is told apart from the job's return */
+     spu_run_with_halt(entry, ctxp);
+     s_job_asserted = (ctxp->status & SPU_STATUS_STOPPED_BY_HALT) && (ctxp->pc & 0x3FFFFu) != 0x3FF00u;
++    /* journey360: SPURS_JOB_ASSERT_DUMP=<n>: for the first n jobs that stop on their assertion, every register's
++     * preferred word, the ioBuffer as the job left it, and (SPURS_JOB_ASSERT_SPREL=<hex off>:<hex len>) the store at
++     * SP + off: where a bad value the assertion caught came from. */
++    if (s_job_asserted) {
++        static int lim = -1; static volatile int seen;
++        if (lim < 0) { const char* e = getenv("SPURS_JOB_ASSERT_DUMP"); lim = e ? atoi(e) : 0; }
++        if (lim > 0 && __atomic_add_fetch(&seen, 1, __ATOMIC_RELAXED) <= lim) {
++            fprintf(stderr, "[job-assert] img=%d job 0x%08X pc=0x%05X regs:", image_id, job_ea, ctxp->pc & 0x3FFFFu);
++            for (int i = 0; i < 128; i++) {
++                if (!(i & 7)) fprintf(stderr, "\n  r%-3d", i);
++                fprintf(stderr, " %08X", ctxp->gpr[i]._u32[0]);
++            }
++            fprintf(stderr, "\n[job-assert] ioBuffer at 0x%05X (%u bytes):", io_ls, size_io);
++            for (uint32_t o = 0; o < size_io && o < 0x200u; o += 4u) {
++                if (!(o & 31u)) fprintf(stderr, "\n  +%03X:", o);
++                const uint8_t* q = ls + ((io_ls + o) & (SPU_LS_SIZE - 1u));
++                fprintf(stderr, " %02X%02X%02X%02X", q[0], q[1], q[2], q[3]);
++            }
++            const char* sr = getenv("SPURS_JOB_ASSERT_SPREL");
++            if (sr) {
++                char* t = NULL; const uint32_t off = (uint32_t)strtoul(sr, &t, 16);
++                const uint32_t len = (t && *t == ':') ? (uint32_t)strtoul(t + 1, NULL, 16) : 0x40u;
++                const uint32_t a = (ctxp->gpr[1]._u32[0] + off) & (SPU_LS_SIZE - 1u) & ~3u;
++                fprintf(stderr, "\n[job-assert] SP 0x%05X + 0x%X = 0x%05X:", ctxp->gpr[1]._u32[0], off, a);
++                for (uint32_t o = 0; o < len && o < 0x400u; o += 4u) {
++                    if (!(o & 31u)) fprintf(stderr, "\n  +%03X:", o);
++                    const uint8_t* q = ls + ((a + o) & (SPU_LS_SIZE - 1u));
++                    fprintf(stderr, " %02X%02X%02X%02X", q[0], q[1], q[2], q[3]);
++                }
++            }
++            fprintf(stderr, "\n");
++        }
++        static volatile int ls_seen;
++        if (ls_img == image_id && s_ls_start) {
++            const int k = __atomic_fetch_add(&ls_seen, 1, __ATOMIC_RELAXED);
++            if (k < 3) {
++                char nm[64];
++                for (int w = 0; w < 2; w++) {
++                    snprintf(nm, sizeof nm, "ls_assert_%d_%s.bin", k, w ? "end" : "start");
++                    FILE* f = fopen(nm, "wb");
++                    if (f) { fwrite(w ? ls : s_ls_start, 1, SPU_LS_SIZE, f); fclose(f); }
++                }
++                fprintf(stderr, "[job-assert] store written: ls_assert_%d_{start,end}.bin (pc 0x%05X)\n", k,
++                        ctxp->pc & 0x3FFFFu);
++            }
++        }
++    }
+     ctxp->tramp_slot = 0;
+     { extern void spu_dma_job_end(spu_context* ctx); spu_dma_job_end(ctxp); }
+ #if defined(F360_CONSOLE)
 diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
 index 818450aa..547b75a6 100644
 --- a/runtime/syscalls/lv2_register.c

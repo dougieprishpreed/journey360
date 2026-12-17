@@ -43,6 +43,8 @@ of the sound streams) are stored shortened, and the port finds them under those 
 - Fixed in round 3: SPU jobs' memory-check guard words, the SPURS kernel area some jobs read, the command buffer's
   wrap, the scarf cloth's float precision, RSX reports landing in the command buffer, and the report area the
   post-processing needs.
+- Fixed in round 4: the sand particles' float precision (they went NaN and overflowed the sand texture job's
+  buffer).
 - Next: console test results, then whatever they show.
 
 ## Credits

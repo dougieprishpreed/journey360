@@ -76,9 +76,16 @@ fi
 # every frame, test host runs 68-76; none with these exact, run 77). J360_SPU_EXACT_JOBS overrides the list (empty:
 # none).
 J360_CLOTH_JOBS="jjob_00581C80;jjob_00587C00;jjob_0058A300;jjob_0058D280;jjob_00594280"
+# The sand particle jobs (binaries 0x5E2E00, image 44, and 0x5DCA00, image 41) the same way: each starts with the SPU's
+# divide idiom on a parameter that can be 0 (frest, fm, fnms, fma). The SPU saturates x/0 to its largest value; the
+# approximate forms give inf, then inf*0 = NaN in the correction step, added to all 4096 particles, which stay NaN for
+# good. The SandTex job (0x5D3100) then bins them all into one cell, DMAs 4160 list entries into its 4096-entry buffer
+# over its own pointer table and stops on its assertion (test host runs 76-93; none with these exact, run 95).
+J360_SAND_JOBS="jjob_005E2E00;jjob_005DCA00"
+J360_EXACT_DEFAULT="$J360_CLOTH_JOBS;$J360_SAND_JOBS"
 cmake -S "$SRC/console" -B "$BUILD" -G Ninja -DCMAKE_TOOLCHAIN_FILE="$TC" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 	-DF360_V4X_LIB="$V4X_LIB" -DF360_SPU_PREF_CHECK="${F360_SPU_PREF_CHECK:-OFF}" -DF360_HOT_O3="${F360_HOT_O3:-OFF}" \
-	-DJ360_SPU_EXACT_JOBS="${J360_SPU_EXACT_JOBS-$J360_CLOTH_JOBS}" >/dev/null || { echo "configure failed"; exit 1; }
+	-DJ360_SPU_EXACT_JOBS="${J360_SPU_EXACT_JOBS-$J360_EXACT_DEFAULT}" >/dev/null || { echo "configure failed"; exit 1; }
 cmake --build "$BUILD" --target "$TARGET" -- -k 0 -j"${JOBS:-6}" 2>&1 | tee "$BUILD/build.log" | grep -E "error|FAILED|warning: implicit" | head -80 || true
 tail -1 "$BUILD/build.log"
 # The Xenon's VMX lacks AltiVec's integer multiplies and sums (vmule*/vmulo*/vmsum*/vsum*, vmhaddshs, vmladduhm) and

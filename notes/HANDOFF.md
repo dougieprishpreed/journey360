@@ -4,6 +4,34 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
+## Round 4 (2026-12-17): the SandTex job's assertion
+
+Round 3's open item: job binary 0x5D3100 (image 38, the "SandTex" chain `0x1595B180`) stopped on `heqi` at 0x1D54.
+It was not that job's fault (runs 92-97):
+
+- At the stop its pointer table on the stack (`SP+0x2A4A0`: LS pointers to its three input records, built by its
+  main at 0x1F74 from the job's DMA list) held 0x7FC00000. `SPURS_JOB_ASSERT_LS=38` (the store at the job's start
+  and at the stop) showed what wrote it: passes 1 and 2 GET a halfword index list into an 8 KB buffer (0x33D00,
+  4096 entries) right below that table, sized 2 * a count read from a 32-byte table in main memory. The count was
+  0x1040 (4160): 8320 bytes, 128 over, onto the table. The two 16 KB float arrays the same pass GETs (from the
+  record's `+4`/`+8` EAs, 0x1592C000/0x15930000: particle positions) were NaN in all 4096 entries.
+- `F360_WATCH_EA=1592C000:4000`: those arrays are written by images 44 (binary 0x5E2E00) and 41 (0x5DCA00, in the
+  SandTex chain), both PUTting NaN. Image 44 starts with the SPU divide idiom on a parameter word (`+0x10`) that can
+  be 0: `frest`, `fi`, `q = n * e`, `r = n - q * d` (fnms), `q += r * e`. A real SPU saturates (x/0 is its largest
+  value; it never makes Inf or NaN). The approximate float forms (SPU_VMX_APPROX_FLOAT: host IEEE floats) give
+  q = Inf and r = Inf * 0 = NaN, which the job adds to every particle; NaN then fails every range check, so the
+  particles never respawn, all land in the last cell, and the SandTex job's list for that cell overflows.
+- build_console.sh now builds images 41 and 44 with the exact float forms too (`J360_SAND_JOBS`, part of the default
+  `J360_SPU_EXACT_JOBS`). Run 95 (150 s): finite positions every cycle, no assertion (run 93: 16 by 110 s).
+  Run 97 (600 s): 730 flips (run 90: 671), no job assertion, no halted SPU, no bad FIFO word, no cloth NaN. The
+  candidate console build (this state) is staged in E:\Apps\journey360.
+
+Diagnostics added: `SPURS_JOB_ASSERT_DUMP=<n>` (registers, ioBuffer and, with `SPURS_JOB_ASSERT_SPREL=<off>:<len>`,
+the store at SP + off, for the first n jobs that stop on their assertion), `SPURS_JOB_ASSERT_LS=<image>` (that image's
+store at its start and at the stop, `ls_assert_<n>_{start,end}.bin` in the run folder), `F360_NAN_PUTS=1` (each image's
+PUTs carrying the host's default NaN 0x7FC00000/0xFFC00000). On the test host only the post-processing PM (image 117)
+still shows some; it passes on data from RSX surfaces, which nothing renders there.
+
 ## Round 3 (2026-12-17): past ~630 frames
 
 Round 2's stop at ~630 flips was several separate holds, fixed in turn (runs 55-90):
@@ -60,7 +88,7 @@ Result (run 90, 600 s): 671 flips and still drawing (slowly: qemu runs the lifte
 no bad FIFO word, no NaN, no SPURS warning. The candidate console build (this state) is staged in E:\Apps\journey360.
 Open: job binary 0x5D3100 (image 38, chain 0x1595B180) stops on its assertion (`heqi` at 0x1D54, r3 = 0x7FC00014)
 from about a minute in, as in every run since round 2; the chain goes on (`[spurs-job] ... a job's assertion
-(hw68)`). Exact SPU floats for it change nothing (run 91: 4 by 70 s, as run 90).
+(hw68)`). Exact SPU floats for it change nothing (run 91: 4 by 70 s, as run 90). Resolved in round 4 (above).
 
 Other things seen in these runs:
 - Job 0x581C80 prints through spu_printf (event port 1, reply by mailbox); `sys_spu_thread_write_spu_mb` finds no
