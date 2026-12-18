@@ -48,7 +48,15 @@ static void c_draw(void* u, rsx_topology top, const void* v, u32 vc, u32 stride,
 { (void)u; (void)top; (void)v; (void)vc; (void)stride; (void)idx; (void)ic; }
 static void c_clear_color(void* u, u32 s, const float c[4]) { (void)u; (void)s; (void)c; }
 static void c_clear_ds(void* u, u32 d, u32 fl, float z, u8 st) { (void)u; (void)d; (void)fl; (void)z; (void)st; }
-static void c_present(void* u, u32 s) { (void)u; (void)s; }
+/* journey360 (sixth console boot): the engine's report every J360_CAPTURE_REPORT flips (default 100; the Vulkan backend
+ * makes it every 600), for the test host's write tracking and texture release (J360_WT_TEST) */
+static void c_present(void* u, u32 s)
+{
+    (void)u; (void)s;
+    static unsigned n, every;
+    if (!every) { const char* e = getenv("J360_CAPTURE_REPORT"); every = e && atoi(e) > 0 ? (unsigned)atoi(e) : 100u; }
+    if (++n % every == 0) { extern void rsx_draw_engine_time_report(unsigned flip); rsx_draw_engine_time_report(n); }
+}
 static void c_readback(void* u, u32 s, u32 x, u32 y, u32 w, u32 h, void* out, u32 pitch)
 { (void)u; (void)s; (void)x; (void)y; for (u32 r = 0; r < h; r++) memset((u8*)out + (size_t)r * pitch, 0, (size_t)w * 4u); }
 static int c_dreadback(void* u, u32 d, u32 x, u32 y, u32 w, u32 h, float* out, u32 pitch)

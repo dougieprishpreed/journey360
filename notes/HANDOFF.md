@@ -174,6 +174,68 @@ interpreter, SPU work whose results nothing reads, and lifted code size.
 - Staged: E:\Apps\journey360\default.xex, SHA-256 BADF4002..., 32,493,568 bytes; the .prxb files and rehost.bin
   are unchanged (no need to run 360convert again). After the next boot: default.log, f360_tail.txt and
   f360_watch.txt.
+- **Sixth console boot** (BADF4002): stuck on a black screen after the logos; the Guide still opened, and the console
+  froze on the way back to the dashboard. The VMX trampolines held (no fault). Out of memory at the title's first
+  frame: `[mem] title MB` free 0 (image 53, stacks 29, virtual 322 = the guest's ~301 and newlib's ~21, physical 73),
+  32 graphics blocks refused (58.9 MB asked: textures, the half-float targets' copies 6.6 MB each, depth 3.4 MB), and 12
+  `not supported: blending into float colour attachments` (Xenos can't blend into 16_16_16_16_FLOAT, so vulkan4xenon
+  refuses every pipeline that would). A texture whose image could not be made was never tried again.
+  The PC replay (cap129, Xenos mode, batched) put the title's graphics images at ~84 MB with PC-sized depth.
+  Journey keeps every texture twice: the level's 65 MB of texture data in RSX local memory (of 197 MB of level data,
+  from pssg_sizes over the 137 files open at the title) and each uploaded image.
+  - **Texture pages given back** (rsx_draw_engine.c `eng_tex_release`, platform `f360_wt_release`/`f360_wt_recommit`;
+    `J360_TEX_RELEASE=0` off): once a texture of 64 KB or more in RSX local memory is uploaded and its pages are
+    protected (write tracking by inaccessible pages, the console's mode since hw47), the pages wholly inside it are
+    decommitted and marked gone. Still "protected" to the tracker, so the texture stays clean and is never read again
+    while nothing writes there. Any access to a gone page faults as a protected one does: a zero page is committed in
+    its place and the access counts as a write, so a level loading new data there is seen as before. A texture that
+    still holds the only copy of its bytes (released, its pages clean) is never aged out or evicted
+    (`eng_tex_pinned`); once written or decommitted it goes as any other. A new texture over gone bytes takes the same
+    texture's image when its key matches, else reads them again (zero where not rewritten), logged. Report line:
+    `[rsx engine] flips N: textures given back ... (MB of guest pages); pages touched again ..., textures read again,
+    keys sharing one`, with the first 16 such events logged as they happen (and the first 4 textures given back).
+    A second thread faulting on a page whose first fault is still committing it waits for that (rsx_wt_fault).
+    The console checks it once at boot, on a page of its own (rehost_xsdk.c `wt_release_test`: a decommitted page
+    read, then written, one fault each, back as zeros): `[wt] self-test, texture pages given back: passed|FAILED`;
+    failing leaves the release off.
+    Test host: `J360_WT_TEST=1` (rehost_linux64.c: mprotect tracking over 0x20000000-0x2DA00000, released pages zeroed
+    as the console's decommit leaves them; vm.h vm_commit unprotects first as on the PC) with `RSX_REPLAY_CAPTURE`
+    (the engine on the capture backend, which now reports every `J360_CAPTURE_REPORT` flips, default 100).
+    Run 143 (that, to flip 611) had tracking up and nothing given back before the title's textures loaded, and was
+    stopped there: the release has not run on any host yet, so the console's `textures given back` and `touched
+    again` lines are its first test. `J360_TEX_RELEASE=0` in j360_env.txt turns it off.
+  - **Half-float targets at 32 bits** (rsx_vulkan_backend.c; `J360_FP16_TARGETS=16` keeps half floats on the console,
+    `=8` narrows on the PC replay). The 1280x720 target and its copies (`J360_FP16_NARROW_MINW`, default 1280) are
+    RGBA8 holding rgb / S (`J360_FP16_SCALE`, default 4): a draw into one writes its colour scaled down when its blend
+    keeps that exact (`vk_hdr_scale_out`: the multiplying forms DST_COLOR / ZERO,SRC_COLOR take it as it is), a draw
+    sampling one or its copy goes through a twin pipeline whose program multiplies those units' samples by S
+    (`vk_hdr_pipe`, up to six twins a pipeline, keyed by the units and by the target being narrowed or not), clears
+    are scaled down and readbacks up (to the halves the engine expects). `J360_HDR_LOG=1` lists those pipelines;
+    `J360_SIM_XENOS_FLOAT_BLEND=1` refuses blends into half floats on the PC replay as vulkan4xenon does.
+    PC replay against fp16 (cap129, Xenos mode, batched, blends into half floats refused as on the console), mean
+    difference at flips 720 (title) / 920 / 1000 (intro): fp16 as the console had it 3.5 / 4.1 / 8.3 (the title's
+    rays, clouds and sun missing); 1280-only at S=4 1.5 / 5.7 / 10.8 (the title whole; the intro's glitter a little
+    whiter, clipped past 4); a plain clamp (S=1) left a green cast and pale sand; every half-float target narrowed
+    left stepped blocks in the far dunes (the 640x360 to 20x11 chain holds more than colour), and there S=2 and
+    S=8 did no better than 4 (1280-only at 8 and 16 not compared: those runs were stopped). Trap found on the way: a pipeline must keep its source for a twin whatever it draws into (the
+    tone map into the RGBA8 display buffer samples the narrowed target), or the frame comes out up to 4x darker.
+    The console shader pack (make_console_shaders.sh) now replays with `J360_FP16_TARGETS=8`, so its programs are
+    the narrowed ones.
+  - **Smaller:** the feedback copy of a target released before its next one is taken, so the pool reuses its image
+    (one copy a surface, not two); 2 swapchain images on the console (`J360_SWAP_IMAGES`); the uniform ring 0.25 MB a
+    slot (`F360_VK_RINGS` takes fractions now; the title's batches use at most 72 KB, while vertices 4091 of 4096 KB
+    and staging 2037 of 2048 KB stay); stacks: SPU job threads, SPURS job workers and walkers 640 KB (1.9 times the
+    deepest measured, 336-366 KB), the renderer 512 KB (46 KB used); a texture whose image could not be made is tried
+    again 8 frames on.
+  - **Console lines added:** `[mem] thread N: stack X KB ... from lr ...` for every thread made (the creators' return
+    addresses), `[mem] guest committed MB: eboot ... rsx ...` with the title line, `[mem] gpu images` by kind every
+    `J360_GPU_MEM_EVERY` flips (600) and at the first refused block, `J360_GPU_MEM_LIST=1` each image of 1 MB or more.
+  - **j360_env.txt** beside default.xex (rehost_main.c `j360_env_file`): `NAME=value` lines set before the built-in
+    defaults, logged as `[rehost] j360_env.txt: ...`. Switches for a console run without a rebuild.
+- Staged: E:\Apps\journey360\default.xex, SHA-256 D5681224..., 32,935,936 bytes (image to 0x855C0000, .jit 9 MB); the
+  .prxb files and rehost.bin are unchanged (no need to run 360convert again). After the next boot: default.log,
+  f360_tail.txt and f360_watch.txt; look for `[wt] self-test, texture pages given back`, `[mem] thread`, `[mem] guest
+  committed MB`, `[mem] gpu images`, `[rsx engine] ... textures given back` and any `not supported` line.
 - For the console: frame rate in the intro and walking, `[jobprof]` every 10 s and `[spu-interp]` every 60 s (it
   should stay near zero). Test-host shares of job time at the title: image 38 SandTextureBlit ~24%, image 5 cloth
   ~11%, image 8 ~9%, image 30 ~7%: the candidates for native rewrites once the console's own times are in.

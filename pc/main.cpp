@@ -402,9 +402,20 @@ extern "C" int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
     return VirtualProtect(vm_base + ea, bytes, readonly ? (wt_noaccess() ? PAGE_NOACCESS : PAGE_READONLY) : PAGE_READWRITE,
                           &old) ? 0 : -1;
 }
+/* journey360: texture pages given back (rsx_draw_engine.c eng_tex_release), with F360_WT_NOACCESS=1 */
+extern "C" int f360_wt_release(uint32_t ea, uint32_t bytes)
+{
+    return VirtualFree(vm_base + ea, bytes, MEM_DECOMMIT) ? 0 : -1;
+}
+extern "C" int f360_wt_recommit(uint32_t ea)
+{
+    return VirtualAlloc(vm_base + (ea & ~0xFFFu), 4096, MEM_COMMIT, PAGE_READWRITE) ? 0 : -1;
+}
 #else
 extern "C" int f360_wt_init(uint32_t*, uint32_t*) { return -1; }
 extern "C" int f360_wt_protect(uint32_t, uint32_t, int) { return -1; }
+extern "C" int f360_wt_release(uint32_t, uint32_t) { return -1; }
+extern "C" int f360_wt_recommit(uint32_t) { return -1; }
 #endif
 
 /* ---------------------------------------------------------------------------

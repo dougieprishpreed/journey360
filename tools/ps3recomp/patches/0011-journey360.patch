@@ -67,7 +67,7 @@ index 6903c4cd..4e9543e9 100644
      assert(data_digital2(0) & CROSS_BIT);
      a->buttons = 0;
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index 846f0a71..d8df8c1c 100644
+index 846f0a71..6c49759e 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
 @@ -1321,6 +1321,14 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
@@ -171,7 +171,7 @@ index 846f0a71..d8df8c1c 100644
 +     * where it is address space. */
  #if defined(F360_XSDK)
 -    const unsigned stack = 2u << 20;
-+    const unsigned stack = 1u << 20;
++    const unsigned stack = 640u << 10;   /* journey360 (sixth console boot): 1.9 times the 336 KB measured */
  #else
      const unsigned stack = 16u << 20;
  #endif
@@ -312,7 +312,7 @@ index 846f0a71..d8df8c1c 100644
      if (!__atomic_load_n(&s_jcw[i].started, __ATOMIC_ACQUIRE)) {
  #if defined(F360_XSDK)
 -        const unsigned stack = 2u << 20;   /* committed whole on the console (jc_pool_workers) */
-+        const unsigned stack = 1u << 20;   /* committed whole on the console (jc_pool_workers) */
++        const unsigned stack = 640u << 10;   /* committed whole on the console (jc_pool_workers) */
  #else
          const unsigned stack = 16u << 20;
  #endif
@@ -628,10 +628,22 @@ index 5944a4a7..08fda275 100644
  {
      const u32 cap = s_vs_src_bytes < sizeof s_vs_tmp ? A16(s_vs_src_bytes) : (u32)sizeof s_vs_tmp;
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index d2c8e021..4d477a71 100644
+index d2c8e021..1d4e0334 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
-@@ -47,7 +47,11 @@ extern u32 ppu_vm_size;
+@@ -24,6 +24,11 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#if !defined(_WIN32)
++#include <sched.h>   /* journey360: sched_yield (rsx_wt_fault) */
++#else
++#define sched_yield() ((void)0)
++#endif
+ #include "ps3emu/log_first.h"
+ #define RSX_REPLAY_CAPTURE_IMPL   /* forever360: RSX_REPLAY_CAPTURE, the engine's inputs for a replay on another host */
+ #include "rsx_replay_capture.h"
+@@ -47,7 +52,11 @@ extern u32 ppu_vm_size;
  #define ENG_MAX_ZDEPTHS    64
  #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
  #define ENG_MAX_VTEXTURES  64
@@ -643,7 +655,145 @@ index d2c8e021..4d477a71 100644
  #define ENG_PIPELINE_INDEX 16384u        /* open-addressed key index, 2x the table */
  #define ENG_VP_MEMO        8
  #define ENG_MAX_BATCHES    256
-@@ -1908,16 +1912,25 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
+@@ -156,6 +165,7 @@ typedef struct {
+     u32 last_frame;             /* forever360 (hw31): g.frames when last bound (eng_textures_age_out) */
+     u32 wt_token;               /* forever360 (hw42): eng_wt_track's when its bytes were last checked (0: none) */
+     u32 wt_dirty_frame;         /* forever360 (hw48): g.frames when its bytes last changed or its pages were found written */
++    u8  released;               /* journey360: its guest pages given back once uploaded (eng_tex_release) */
+ 
+ } eng_texture;
+ 
+@@ -683,6 +693,20 @@ static volatile u32 s_wt_gen;
+ static int s_wt_on = -1;
+ static volatile unsigned long long s_wt_n_fault, s_wt_n_skip, s_wt_n_check, s_wt_n_prot, s_wt_n_hot, s_wt_n_kernel;
+ static int s_wt_stop;     /* hw43: protect calls kept failing: nothing new tracked (faults still taken) */
++/* journey360 (sixth console boot): texture pages given back. The title holds every texture twice, the guest's bytes
++ * (Journey loads a level's 65 MB of textures into RSX local memory) and the backend's image, and the console ran out of
++ * memory at the title's first frame. Once a texture in RSX local memory is uploaded and its pages are protected, the
++ * pages wholly inside it are decommitted (the platform's f360_wt_release) and marked gone: still "protected" to the
++ * tracker, so the texture stays clean and is never checked or read again while nothing writes there. Any access to a
++ * gone page faults as a protected page does: rsx_wt_fault commits a zero page in its place (f360_wt_recommit) and marks
++ * it written, so a game that loads new data there is seen as before (the bytes it has not written yet read zero).
++ * Such a texture is never aged out or evicted (its bytes are gone); another key over the same bytes takes its image.
++ * A gone page mid-release is PROT|BUSY, a state nothing else makes: a fault on it waits. J360_TEX_RELEASE=0: off. */
++static u8* s_wt_gone;
++static unsigned long long s_rel_tex, s_rel_pages, s_rel_faults, s_rel_reread, s_rel_alias, s_rel_fail;
++static u32 s_rel_logged;
++extern int f360_wt_release(u32 ea, u32 bytes);   /* the platform's: decommit; 0 when done */
++extern int f360_wt_recommit(u32 ea);              /* the platform's: a zero page committed there; 0 when done */
+ /* hw43c: a page's last reference by a vertex stream the backend's worker reads in place (rsx_be_thread.c
+  * px_draw_native): the queue position past that draw's record, low bit set (0: none). Anything that would make the page
+  * writable first waits for the worker to pass it (wt_wait_ref): the game may write a draw's arrays as soon as the walk
+@@ -741,6 +765,10 @@ static int eng_wt_on(void)
+      * fault). hw60: the kept index runs on, read through opened pages (dc_fused_index_cached). */
+     s_wt_noaccess = f360_wt_noaccess();
+     s_wt_kstamp = (u32*)calloc(pages, sizeof(u32));   /* forever360 (hw50) */
++    {   /* journey360: texture pages given back (eng_tex_release), where pages fault on any access */
++        const char* r = getenv("J360_TEX_RELEASE");
++        if (s_wt_noaccess && !(r && *r == '0')) s_wt_gone = (u8*)calloc(pages, 1);
++    }
+     /* hw48: trusted by default (hw47's level: 99% of checks unwritten, 0 missed); F360_WT_TRUST=0 checks them all */
+     { const char* t = getenv("F360_WT_TRUST"); s_wt_check = s_wt_noaccess && t && *t == '0'; }
+     if (!s_wt_noaccess)
+@@ -897,12 +925,34 @@ int rsx_wt_fault(u32 ea)
+     wt_wait_ref(p);   /* forever360 (hw43c): a draw queued to read it in place sees it as it was */
+     int mine = 0;
+     for (;;) {
++        if ((v & (WT_PROT | WT_BUSY)) == (WT_PROT | WT_BUSY)) {   /* journey360: being given back (eng_wt_release) */
++            sched_yield();
++            v = __atomic_load_n(&s_wt[p], __ATOMIC_ACQUIRE);
++            continue;
++        }
+         if (!(v & WT_PROT)) break;   /* another thread's fault took it, or never protected again: just make it writable */
+         const u32 want = (v & (WT_EVER | WT_HOT)) | WT_BUSY | wt_next_gen();
+         const u32 got = wt_cas(p, v, want);
+         if (got == v) { mine = 1; v = want; break; }
+         v = got;
+     }
++    /* journey360: another thread's fault took a page given back and is committing it again (only a fault's owner or
++     * rsx_wt_forget, which clears the mark first, takes the protection off such a page): opening it before that
++     * finishes would fail on the console (no memory behind it), so wait */
++    if (!mine && s_wt_gone)
++        while (__atomic_load_n(&s_wt_gone[p], __ATOMIC_ACQUIRE)) sched_yield();
++    if (mine && s_wt_gone && __atomic_load_n(&s_wt_gone[p], __ATOMIC_ACQUIRE)) {
++        /* journey360: a page given back: a zero page in its place, the access marked a write */
++        const int rc = f360_wt_recommit(WT_LO + (p << 12));
++        __atomic_store_n(&s_wt_gone[p], 0, __ATOMIC_RELEASE);
++        s_rel_faults++;
++        if (rc != 0) s_rel_fail++;
++        if (s_rel_logged < 16u) {
++            s_rel_logged++;
++            fprintf(stderr, "[rsx engine] a texture page given back was touched again: 0x%08X (%s)\n", ea,
++                    rc == 0 ? "a zero page in its place" : "NOT committed");
++        }
++    }
+     const int ok = f360_wt_protect(WT_LO + (p << 12), 4096u, 0) == 0;   /* idempotent */
+     if (mine) {
+         s_wt_n_fault++;
+@@ -941,6 +991,7 @@ void rsx_wt_forget(u32 ea, u32 bytes)
+     const u32 lo = ea < WT_LO ? WT_LO : ea, hi = (ea + bytes > WT_HI || ea + bytes < ea) ? WT_HI : ea + bytes;
+     for (u32 p = (lo - WT_LO) >> 12; p <= (hi - 1u - WT_LO) >> 12; p++) {
+         wt_wait_ref(p);   /* forever360 (hw43c): a decommit takes the bytes away */
++        if (s_wt_gone) __atomic_store_n(&s_wt_gone[p], 0, __ATOMIC_RELEASE);   /* journey360: decommitted anyway */
+         u32 v = __atomic_load_n(&s_wt[p], __ATOMIC_ACQUIRE);
+         if (!(v & (WT_EVER | WT_PROT))) continue;
+         while (wt_cas(p, v, (v & WT_HOT) | wt_next_gen()) != v) v = __atomic_load_n(&s_wt[p], __ATOMIC_ACQUIRE);
+@@ -984,6 +1035,42 @@ void rsx_wt_inplace_end(const void* data, u32 bytes, u32 end)
+     for (u32 p = p0; p <= p1; p++) __atomic_store_n(&s_wt_ref[p], end | 1u, __ATOMIC_RELEASE);
+ }
+ 
++/* journey360: the pages wholly inside [ea, ea + bytes), protected, unwritten, not written often, given back. Each is
++ * claimed (PROT|BUSY: a fault waits) before its decommit. Returns how many went. */
++static u32 eng_wt_release(u32 ea, u32 bytes)
++{
++    if (!s_wt_gone || s_wt_on <= 0 || ea < WT_LO || bytes > WT_HI - ea) return 0;
++    const u32 lo = (ea + 0xFFFu) & ~0xFFFu, hi = (ea + bytes) & ~0xFFFu;
++    if (hi <= lo) return 0;
++    u32 n = 0;
++    for (u32 a = lo; a < hi; a += 4096u) {
++        const u32 p = (a - WT_LO) >> 12;
++        if (__atomic_load_n(&s_wt_gone[p], __ATOMIC_ACQUIRE)) continue;
++        if (s_wt_ref && __atomic_load_n(&s_wt_ref[p], __ATOMIC_ACQUIRE)) continue;   /* a stream read in place */
++        const u32 v = __atomic_load_n(&s_wt[p], __ATOMIC_ACQUIRE);
++        if ((v & (WT_PROT | WT_BUSY | WT_HOT | WT_EVER)) != (WT_PROT | WT_EVER)) continue;
++        if (s_wt_kstamp) {   /* the kernel wrote it lately (forever360 hw50) */
++            const u32 k = __atomic_load_n(&s_wt_kstamp[p], __ATOMIC_ACQUIRE);
++            if (k && (u32)(g.frames - k) < 64u) continue;
++        }
++        if (wt_cas(p, v, v | WT_BUSY) != v) continue;
++        const int ok = f360_wt_release(a, 4096u) == 0;
++        if (ok) __atomic_store_n(&s_wt_gone[p], 1, __ATOMIC_RELEASE);
++        u32 o = v | WT_BUSY;
++        while (wt_cas(p, o, o & ~WT_BUSY) != o) o = __atomic_load_n(&s_wt[p], __ATOMIC_ACQUIRE);
++        if (ok) n++;
++    }
++    return n;
++}
++/* journey360: whether any page of [ea, ea + bytes) was given back */
++static int eng_wt_gone_any(u32 ea, u32 bytes)
++{
++    if (!s_wt_gone || s_wt_on <= 0 || !bytes || ea < WT_LO || ea >= WT_HI || bytes > WT_HI - ea) return 0;
++    for (u32 p = (ea - WT_LO) >> 12; p <= (ea + bytes - 1u - WT_LO) >> 12; p++)
++        if (__atomic_load_n(&s_wt_gone[p], __ATOMIC_ACQUIRE)) return 1;
++    return 0;
++}
++
+ /* the texture's guest range, as a guest address */
+ static int eng_wt_range(u32 location, u32 offset, u32 span, u32* ea)
+ {
+@@ -1215,6 +1302,11 @@ void rsx_draw_engine_time_report(unsigned flip)
+                         s_wt_ck_compared,
+                         s_wt_ck_missed, s_wt_n_fault_rd, s_wt_n_fault_wr, s_wt_n_prot_calls,
+                         ENG_MS(s_tk_wt_prot) / 1000.0, s_wt_n_open, s_wt_n_hot);
++                if (s_wt_gone)   /* journey360 (eng_tex_release): totals since boot */
++                    fprintf(stderr, "[rsx engine] flips %u: textures given back %llu (%.1f MB of guest pages); pages "
++                            "touched again %llu (%llu not committed), textures read again %llu, keys sharing one %llu\n",
++                            flip, s_rel_tex, (double)s_rel_pages / 256.0, s_rel_faults, s_rel_fail, s_rel_reread,
++                            s_rel_alias);
+                 s_wt_ck_checks = s_wt_ck_would = s_wt_ck_compared = s_wt_ck_missed = s_wt_ck_trusted = 0;
+                 s_wt_n_fault_rd = s_wt_n_fault_wr = s_wt_n_open = s_wt_n_prot_calls = s_tk_wt_prot = 0;
+             }
+@@ -1908,16 +2000,25 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
      }
  }
  
@@ -670,7 +820,162 @@ index d2c8e021..4d477a71 100644
          return;
      }
      const eng_surface* s = &g.surfaces[slot];
-@@ -2946,6 +2959,323 @@ static int eng_zdepth_to_guest(u32 slot)
+@@ -2399,13 +2500,23 @@ static int tex_gone_find(u32 key)
+         if (s_tex_gone[i].key == key) { s_tex_gone[i].key = 0; return s_tex_gone[i].low ? 1 : 2; }
+     return 0;
+ }
++/* journey360: a texture whose guest pages were given back (eng_tex_release) and not written since holds the only copy
++ * of its bytes: never aged out or evicted. Once its pages are written (the game loaded something else there) or
++ * decommitted, its image is stale like any other and goes as any other. */
++static int eng_tex_pinned(const eng_texture* e)
++{
++    if (!e->released) return 0;
++    u32 ea;
++    if (!e->wt_token || !eng_wt_range(e->location, e->offset, e->span, &ea)) return 0;
++    return eng_wt_clean(ea, e->span, e->wt_token);
++}
+ static u32 eng_textures_age_out(u32 min_idle, int compact)
+ {
+     u32 n = 0;
+     for (u32 i = 0; i < g.n_textures; ) {
+         eng_texture* e = &g.textures[i];
+         const int dead = e->location == 0xFFFFFFFFu;
+-        if (i != s_tex_protect && (dead || (u32)(g.frames - e->last_frame) >= min_idle)) {
++        if (i != s_tex_protect && (dead || ((u32)(g.frames - e->last_frame) >= min_idle && !eng_tex_pinned(e)))) {
+             if (e->handle && !dead) {   /* forever360 (hw44) */
+                 const u32 slot = s_tex_gone_next++ % TEX_GONE;
+                 s_tex_gone[slot].key = tex_gone_key(e->location, e->offset, e->format, e->width, e->height);
+@@ -2439,7 +2550,7 @@ static u32 eng_textures_free_oldest(u32 min_idle, unsigned long long need)
+     for (u32 i = 0; i < g.n_textures && nc < ENG_MAX_TEXTURES; i++) {
+         const eng_texture* e = &g.textures[i];
+         if (i != s_tex_protect && e->handle && e->location != 0xFFFFFFFFu &&
+-            (u32)(g.frames - e->last_frame) >= min_idle)
++            (u32)(g.frames - e->last_frame) >= min_idle && !eng_tex_pinned(e))
+             cand[nc++] = (u16)i;
+     }
+     for (u32 a = 1; a < nc; a++) {   /* oldest last use first */
+@@ -2589,6 +2700,21 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+  * cache full evicts the least recently used entry rather than returning
+  * nothing: returning white "made the recovered orphanage render as flat
+  * green/black geometry" (rsx_live_draw.c:2326-2334). */
++/* journey360: an uploaded texture in RSX local memory of 64 KB or more, its pages protected: those wholly inside it
++ * given back (eng_wt_release) */
++static void eng_tex_release(eng_texture* e, u32 ea)
++{
++    if (!s_wt_gone || !e->handle || !e->wt_token || e->location != RSX_LOCATION_LOCAL || e->span < (64u << 10)) return;
++    const u32 n = eng_wt_release(ea, e->span);
++    if (!n) return;
++    if (!e->released && s_rel_tex < 4u)
++        fprintf(stderr, "[rsx engine] texture %u:0x%08X %ux%u format 0x%02X: %u KB of its guest pages given back, frame %u\n",
++                e->location, e->offset, e->width, e->height, e->format, n * 4u, g.frames);
++    if (!e->released) s_rel_tex++;
++    e->released = 1;
++    s_rel_pages += n;
++}
++
+ /* forever360 (hw69): the entry (g.textures[]) the last eng_texture_slot's handle is, ~0u none: a draw record keeps it */
+ static u32 s_ts_last = ~0u;
+ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+@@ -2627,6 +2753,13 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+             }
+     }
+ #undef ENG_TEXTURE_KEY_MATCHES
++    if (hit && !hit->handle && !hit->released && (u32)(g.frames - hit->last_hash_frame) >= 8u) {
++        /* journey360 (sixth console boot): an entry whose image could not be made (out of memory at the title) was
++         * kept with no image and never tried again; now made again as a new entry 8 frames on */
++        hit->location = 0xFFFFFFFFu;
++        hit->last_use_serial = 0;
++        hit = NULL;
++    }
+     if (hit) {
+         eng_texture* e = hit;
+         e->last_frame = g.frames;   /* forever360 (hw31): before any upload, so an emergency age-out spares it */
+@@ -2646,7 +2779,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+          * its pages were protected again, is likeliest then), and not its turn to be checked anyway (one frame in 64, by
+          * its slot), so a write the tracker missed is found within 64 frames. hw47's console: 99% of the level's checks
+          * unwritten, 0 of ~140,000 a 600 flips changed; one in the menus while the game wrote. */
+-        const int wt_trust = wt_would && (!s_wt_noaccess ||
++        const int wt_trust = wt_would && (!s_wt_noaccess || e->released ||   /* journey360: its bytes are gone */
+                              (!s_wt_check && (u32)(g.frames - e->wt_dirty_frame) >= 8u &&
+                               ((g.frames + (u32)(e - g.textures)) & 63u) != 0u));
+         if (e->handle && e->last_hash_frame != g.frames && s_wt_noaccess) {
+@@ -2667,6 +2800,15 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+             unsigned long long tup = 0;
+             s_n_tex_check++;
+             s_wt_n_check++;
++            if (e->released) {   /* journey360: written since given back: read again (pages not rewritten read zero) */
++                e->released = 0;
++                s_rel_reread++;
++                if (s_rel_logged < 16u) {
++                    s_rel_logged++;
++                    fprintf(stderr, "[rsx engine] a texture given back was written and is read again: %u:0x%08X %ux%u "
++                            "format 0x%02X, %u bytes, frame %u\n", location, offset, w, h, fmt, span, g.frames);
++                }
++            }
+             /* hw42: protected before it is read; hw47: inaccessible pages after (opened first, the read would fault) */
+             u32 wt_tok = (wt_have && !s_wt_noaccess) ? eng_wt_track(wt_ea, span) : 0u;
+             if (wt_have && s_wt_noaccess) eng_wt_peek(wt_ea, span);
+@@ -2742,6 +2884,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+                 if (readable) wt_tok = eng_wt_track(wt_ea, span);
+             }
+             e->wt_token = readable ? wt_tok : 0u;   /* forever360 (hw42) */
++            if (wt_have) eng_tex_release(e, wt_ea);   /* journey360 */
+             const unsigned long long tc = eng_tk() - tc0;
+             s_tk_tex_check += tc > tup ? tc - tup : 0;
+         }
+@@ -2762,6 +2905,13 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+         for (u32 i = 1; i < g.n_textures; i++)
+             if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
+                 index = i;
++        {   /* journey360: one whose bytes are still there, when there is one */
++            u32 best = ~0u;
++            for (u32 i = 0; i < g.n_textures; i++)
++                if (!eng_tex_pinned(&g.textures[i]) &&
++                    (best == ~0u || g.textures[i].last_use_serial < g.textures[best].last_use_serial)) best = i;
++            if (best != ~0u) index = best;
++        }
+         evicted = g.textures[index].handle;
+     }
+ 
+@@ -2778,6 +2928,29 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+     e.last_use_serial = ++g.texture_use_serial;
+     u32 new_wt_ea = 0;   /* forever360 (hw42): protected before it is read; hw47: inaccessible pages after it */
+     const int new_wt = eng_wt_range(location, offset, span, &new_wt_ea);
++    if (new_wt && eng_wt_gone_any(new_wt_ea, span)) {
++        /* journey360: bytes given back (eng_tex_release): the same texture's entry (one the key match passed over)
++         * takes that image; anything else (another remap, format or size over those bytes) reads them again, zero
++         * where not rewritten, counted and logged */
++        for (u32 i = 0; i < g.n_textures; i++) {
++            eng_texture* r = &g.textures[i];
++            if (r->handle && r->location == location && r->offset == offset && r->format == fmt &&
++                r->width == w && r->height == h && r->pitch == pitch && r->cubemap == (u32)(cube != 0) &&
++                r->depth == depth && r->levels == levels && r->remap == remap && eng_tex_pinned(r)) {
++                s_rel_alias++;
++                r->last_frame = g.frames;
++                r->last_use_serial = ++g.texture_use_serial;
++                s_ts_last = i;
++                return r->handle;
++            }
++        }
++        s_rel_reread++;
++        if (s_rel_logged < 16u) {
++            s_rel_logged++;
++            fprintf(stderr, "[rsx engine] a new texture over bytes given back is read: %u:0x%08X %ux%u format 0x%02X, "
++                    "%u bytes, frame %u\n", location, offset, w, h, fmt, span, g.frames);
++        }
++    }
+     if (new_wt && !s_wt_noaccess) e.wt_token = eng_wt_track(new_wt_ea, span);
+     if (new_wt && s_wt_noaccess) eng_wt_peek(new_wt_ea, span);
+     { int readable = 0;
+@@ -2798,6 +2971,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
+     if (new_wt && s_wt_noaccess) {   /* forever360 (hw47) */
+         eng_wt_peek_end();
+         if (e.handle) e.wt_token = eng_wt_track(new_wt_ea, span);
++        eng_tex_release(&e, new_wt_ea);   /* journey360 */
+     }
+     if (e.handle && evicted) { g.be->texture_release(g.be->user, evicted); s_tex_gen++; }
+     if (e.handle || !evicted) g.textures[index] = e;
+@@ -2946,6 +3120,323 @@ static int eng_zdepth_to_guest(u32 slot)
      return 1;
  }
  
@@ -994,7 +1299,7 @@ index d2c8e021..4d477a71 100644
  /* A depth write or clear through the current zeta, recorded with what the
   * guest-memory copy needs to lay it out. */
  static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
-@@ -5822,7 +6152,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -5822,7 +6313,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
              const unsigned long long ta0 = eng_tk();
              const eng_unit_again* a = ua_find(u, ureg, usz1);
              u32 hnd = 0;
@@ -1005,7 +1310,7 @@ index d2c8e021..4d477a71 100644
                  hnd = eng_texture_slot(a->location, a->offset, a->format, a->w, a->h, a->levels, a->pitch, (int)a->cube,
                                         a->remap, a->depth);
              s_tk_ua += eng_tk() - ta0;
-@@ -5865,6 +6197,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -5865,6 +6358,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
          const int compressed = base_fmt == RSX_TEX_FMT_DXT1 ||
                                 base_fmt == RSX_TEX_FMT_DXT23 ||
                                 base_fmt == RSX_TEX_FMT_DXT45;
@@ -1016,7 +1321,23 @@ index d2c8e021..4d477a71 100644
          for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
              if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
                  g.surfaces[i].offset != t.offset)
-@@ -6095,6 +6431,11 @@ static int pd_capturing(void)
+@@ -5932,9 +6429,14 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             while (k < n_targets && target_slots[k] != (u32)surface_at) k++;
+             if (k == n_targets) return eng_color_feedback_failure(u, s, &t);
+             if (!feedback[k]) {
++                /* journey360 (sixth console boot): the surface's last copy goes first, so the new copy takes its
++                 * image from the backend's pool: one image a surface, not two (Journey's title holds two 1280x720
++                 * half-float copies, 6.6 MB each on the console, which ran out of memory there). Every feedback
++                 * draw takes its own copy, so the last one is never read again; the backend flushes a batch that
++                 * still samples it before the copy overwrites it. */
++                if (s->feedback) { g.be->texture_release(g.be->user, s->feedback); s->feedback = 0; }
+                 const u32 copy = g.be->color_snapshot(g.be->user, s->handle);
+                 if (!copy) return eng_color_feedback_failure(u, s, &t);
+-                if (s->feedback) g.be->texture_release(g.be->user, s->feedback);
+                 s->feedback = feedback[k] = copy;
+             }
+             if (g.be->surface_view) {
+@@ -6095,6 +6597,11 @@ static int pd_capturing(void)
      if (s_pd.state == 1 && s_pd.after_s &&
          difftime(time(NULL), s_pd.start) >= (double)s_pd.after_s && pd_open_index())
          fprintf(s_pd.index, "from a draw of frame %u, %u s in\n", g.frames, s_pd.after_s);
@@ -1028,7 +1349,7 @@ index d2c8e021..4d477a71 100644
      return s_pd.state == 2;
  }
  
-@@ -6453,7 +6794,7 @@ static void pd_present(u32 presented)
+@@ -6453,7 +6960,7 @@ static void pd_present(u32 presented)
  {
      st_present();   /* forever360 (hw32) */
      if (s_pd.state == 0) pd_capturing();
@@ -1037,7 +1358,7 @@ index d2c8e021..4d477a71 100644
          if (pd_open_index())
              fprintf(s_pd.index, "frame %u (after a frame of %u guest draws)\n",
                      g.frames + 1, g.guest_draws);
-@@ -7342,6 +7683,24 @@ static void eng_present(u32 buffer_id)
+@@ -7342,6 +7849,24 @@ static void eng_present(u32 buffer_id)
                      eng_tex_idle_frames(), g.frames, low, free_mb == ~0u ? 0u : free_mb, g.n_textures, s_tex_aged,
                      s_tex_low, s_tex_emergency);
      }
@@ -1386,7 +1707,7 @@ index dc6ddd45..4e93fd99 100644
          u32 lo = control1 & 0xFFu;
          switch (lo) {
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index cbbac65c..2579d6b3 100644
+index cbbac65c..779204b8 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -45,7 +45,7 @@
@@ -1398,7 +1719,131 @@ index cbbac65c..2579d6b3 100644
  #  define RSX_VK_SDL 0
  #  define RSX_VK_DISPLAY 0
  #else
-@@ -3236,21 +3236,37 @@ static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
+@@ -490,6 +490,9 @@ static int vk_find_memory_type(u32 type_bits, VkMemoryPropertyFlags want, u32* o
+     return -1;
+ }
+ 
++static void vk_mem_refused(void);   /* journey360: the images by kind at the first refusals */
++static void vk_mem_report(const char* why);
++
+ static int vk_create_image_levels(vk_image* im, VkFormat fmt, u32 w, u32 h, u32 levels,
+                                   VkImageUsageFlags usage, VkImageAspectFlags aspect)
+ {
+@@ -511,7 +514,12 @@ static int vk_create_image_levels(vk_image* im, VkFormat fmt, u32 w, u32 h, u32
+     }
+     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                  .allocationSize = req.size, .memoryTypeIndex = type };
+-    VK_CHECK(pvkAllocateMemory(s_vk.device, &mai, NULL, &im->mem), "vkAllocateMemory(image)");
++    {   const VkResult r_ = pvkAllocateMemory(s_vk.device, &mai, NULL, &im->mem);
++        if (r_ != VK_SUCCESS) {
++            VK_LOG("vkAllocateMemory(image) failed (VkResult %d)\n", (int)r_);
++            vk_mem_refused();
++            return -1;
++        } }
+     VK_CHECK(pvkBindImageMemory(s_vk.device, im->img, im->mem, 0), "vkBindImageMemory");
+     VkImageViewCreateInfo vci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im->img,
+@@ -2194,6 +2202,13 @@ static int vk_create_swapchain(void)
+     if (!ext.width || !ext.height) return 1;   /* minimized: no drawable area, try again once it is shown */
+ 
+     u32 count = caps.minImageCount + 1;
++#if defined(F360_XSDK)
++    /* journey360 (sixth console boot): two 1280x720 images on the console, not three (3.6 MB each); the title ran
++     * out of memory there. J360_SWAP_IMAGES sets another count. */
++    { const char* e = getenv("J360_SWAP_IMAGES");
++      count = e && atoi(e) >= 2 ? (u32)atoi(e) : 2u;
++      if (count < caps.minImageCount) count = caps.minImageCount; }
++#endif
+     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
+ 
+     static const VkCompositeAlphaFlagBitsKHR alphas[] = {
+@@ -3096,6 +3111,7 @@ typedef struct vk_eng_obj {
+     u32      surface, remap, rsx_fmt;/* VIEW: what it is a view of          */
+     u8       cube;                   /* TEXTURE: six layers, a CUBE view    */
+     u8       snapshot;               /* COLOR: a feedback copy, never a target */
++    u8       narrow;                 /* COLOR (journey360): a half-float target stored as RGBA8 (vk_eng_target_format) */
+     u32      lh;                     /* hw61, COLOR/DEPTH: the engine's height of a target kept at fewer rows
+                                       * (vk_rs_rows); 0 when its image has the engine's rows */
+     u32      mips;                   /* TEXTURE: levels the image was created with */
+@@ -3148,6 +3164,77 @@ static VkFormat vk_eng_format(rsx_be_format f, u32* bpp)
+     }
+ }
+ 
++/* journey360 (sixth console boot): half-float colour targets (RSX surface 0xB, Journey's HDR scene and its bloom
++ * chain) stored as RGBA8 on the console. Xenos blends no float target (vulkan4xenon refused the title's blended
++ * draws, which went missing), a 64-bit 1280x720 target and its depth outgrow eDRAM, and each takes twice the memory
++ * (the title ran out there). Values clamp to 0..1: an approximation of the HDR range. J360_FP16_TARGETS=16 keeps them
++ * half floats, =8 narrows them elsewhere (the PC replay, to see the look). */
++static int vk_fp16_narrow(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        const char* e = getenv("J360_FP16_TARGETS");
++#if defined(F360_XSDK)
++        v = !(e && atoi(e) == 16);
++#else
++        v = e && atoi(e) == 8;
++#endif
++    }
++    return v;
++}
++/* journey360: the narrowest half-float target narrowed, J360_FP16_NARROW_MINW (default 1280: the scene's own target and
++ * its copies). The PC replay's title kept stepped blocks in its far dunes with every half-float target narrowed: the
++ * smaller ones (a 640x360 pair, then 320x180 down to 20x11, a bloom and exposure chain) hold more than colour, and they
++ * cost little (2.2 MB on the console against 7 MB for the 1280x720 target and its copy). */
++static u32 vk_fp16_narrow_minw(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("J360_FP16_NARROW_MINW"); v = e ? atoi(e) : 1280; if (v < 0) v = 0; }
++    return (u32)v;
++}
++static int s_narrow_force = -1;   /* a pipeline built for a target narrowed (1) or not (0); -1: as the setting says */
++static VkFormat vk_eng_target_format(rsx_be_format f, u32* bpp, int* narrow)
++{
++    if (narrow) *narrow = 0;
++    if (f == RSX_BE_FMT_R16G16B16A16F && vk_fp16_narrow() && s_narrow_force != 0) {
++        if (narrow) *narrow = 1;
++        *bpp = 4;
++        return VK_FORMAT_R8G8B8A8_UNORM;
++    }
++    return vk_eng_format(f, bpp);
++}
++/* journey360: a narrowed target keeps colour scaled down, rgb / S (alpha as it is), so the range a half-float target
++ * held past 1.0 survives in 8 bits: S = J360_FP16_SCALE (default 4; 1 is a plain clamp). The PC replay's title with a
++ * plain clamp lost its warm sky to clipping (a green cast, the sand paler). Every draw into such a target writes rgb / S
++ * (vk_hdr_rewrite, when its blend keeps that exact), every draw sampling one or a copy of one multiplies rgb by S, clears
++ * are scaled down and readbacks up. */
++static float vk_hdr_k(void)
++{
++    static float k = -1.0f;
++    if (k < 0.0f) {
++        const char* e = getenv("J360_FP16_SCALE");
++        k = e ? (float)atof(e) : 4.0f;
++        if (!(k >= 1.0f && k <= 64.0f)) k = 4.0f;
++    }
++    return k;
++}
++/* an RGBA8 byte as a half float's bits: rgb scaled back up by S (vk_hdr_k), alpha as it is */
++static u16 vk_u8_half(u8 b, int rgb)
++{
++    static u16 t[2][256];
++    static int made;
++    if (!made) {
++        for (int j = 0; j < 2; j++)
++            for (int i = 1; i < 256; i++) {
++                union { float f; u32 u; } c = { .f = (float)i / 255.0f * (j ? vk_hdr_k() : 1.0f) };
++                const int e = (int)((c.u >> 23) & 0xFFu) - 127 + 15;
++                t[j][i] = e <= 0 ? 0u : (u16)((u32)e << 10 | ((c.u >> 13) & 0x3FFu));
++            }
++        made = 1;
++    }
++    return t[rgb ? 1 : 0][b];
++}
++
+ /* Colour formats the E2 passes render into: RGBA8 for ordinary and display
+  * targets, RGBA16F for SET_SURFACE_FORMAT 0xB HDR targets, and R32F / RGBA32F
+  * for the float targets a title renders small reductions into. All four are
+@@ -3236,21 +3323,37 @@ static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
          if (b != -2) return b;
      }
      /* Unbatched: #552's reused upload staging rather than a buffer created and
@@ -1450,7 +1895,103 @@ index cbbac65c..2579d6b3 100644
      }
      return rc;
  }
-@@ -4241,14 +4257,15 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+@@ -3484,7 +3587,13 @@ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32
+ {
+     (void)user;
+     u32 bpp;
+-    const VkFormat vf = vk_eng_format(fmt, &bpp);
++    int narrow;
++    VkFormat vf = vk_eng_target_format(fmt, &bpp, &narrow);
++    if (narrow && w < vk_fp16_narrow_minw()) {   /* journey360: kept a half-float target */
++        narrow = 0;
++        vf = vk_eng_format(fmt, &bpp);
++    }
++    if (narrow) seed = NULL;   /* journey360: the guest's half floats, not RGBA8 rows */
+     /* Only formats the E2 passes are built for (vk_eng_rt_index). */
+     if (vk_eng_rt_index(vf) < 0 || !w || !h || w > vk_max_dim() || h > vk_max_dim()) {
+         VK_LOG("engine: colour target format %d %ux%u not supported yet\n", (int)fmt, w, h);
+@@ -3501,6 +3610,7 @@ static u32 vk_eng_color_target_create(void* user, rsx_be_format fmt, u32 w, u32
+         vk_destroy_image(&o->im); return 0;
+     }
+     o->kind = VK_ENG_COLOR; o->fmt = vf; o->bpp = bpp; o->w = w; o->h = ph; o->lh = ph != h ? h : 0u;
++    o->narrow = (u8)narrow;
+     /* UNDEFINED -> GENERAL, then the guest's own bytes when the engine could
+      * resolve them, else transparent black so the contents are defined. */
+     if (vk_begin()) { vk_eng_release(user, hd); return 0; }
+@@ -3601,6 +3711,12 @@ static void vk_eng_clear_color(void* user, u32 surface, const float rgba[4])
+                        (u32)(rgba[2] * 255.0f + 0.5f);
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+     if (!o) return;
++    float hk[4];
++    if (o->narrow) {   /* journey360: stored as rgb / S (vk_hdr_k) */
++        const float k = 1.0f / vk_hdr_k();
++        hk[0] = rgba[0] * k; hk[1] = rgba[1] * k; hk[2] = rgba[2] * k; hk[3] = rgba[3];
++        rgba = hk;
++    }
+     if (vk_eng_cc_hold_on() && !o->snapshot && !o->dconv) {
+         o->cc_held = 1;
+         memcpy(o->cc_rgba, rgba, sizeof o->cc_rgba);
+@@ -3701,10 +3817,15 @@ static void vk_eng_present(void* user, u32 surface)
+     /* forever360: what each of the first flips shows, and F360_CAPTURE's stages (vk_cap_*). */
+     if (!s_cap.parsed) vk_cap_parse();
+     const u32 flip = ++s_cap.flips;
++    {   static u32 every;   /* journey360: J360_GPU_MEM_EVERY=<flips> (600) */
++        if (!every) { const char* e = getenv("J360_GPU_MEM_EVERY"); every = e && atoi(e) > 0 ? (u32)atoi(e) : 600u; }
++        if (flip % every == 0) vk_mem_report("periodic"); }
+     { static long sd = -2;   /* forever360: F360_SURF_DUMP (vk_surf_dump) */
+       if (sd == -2) { const char* e = getenv("F360_SURF_DUMP"); sd = e ? atol(e) : -1; }
+       if (sd > 0 && flip == (u32)sd) vk_surf_dump(flip); }
+-    if ((flip % 600u) == 0) {   /* forever360: how many draws share a pass and a submission (VK_DRAW_BATCH) */
++    static u32 stats_every;   /* journey360: J360_VK_STATS_EVERY flips (600), to measure a short capture's rings */
++    if (!stats_every) { const char* e = getenv("J360_VK_STATS_EVERY"); stats_every = e && atoi(e) > 0 ? (u32)atoi(e) : 600u; }
++    if ((flip % stats_every) == 0) {   /* forever360: how many draws share a pass and a submission (VK_DRAW_BATCH) */
+         static u32 d0, p0, s0;
+         static unsigned long long w0, td0, tf0, tu0, tq0, tw0;
+         const u32 d = s_draws_done, p = s_eb_passes, s = s_vk_submits;
+@@ -3844,7 +3965,7 @@ static void vk_eng_color_target_write(void* user, u32 surface, u32 x, u32 y,
+ {
+     (void)user;
+     vk_eng_obj* o = vk_eng_get(surface, VK_ENG_COLOR);
+-    if (!o || o->fmt != VK_FORMAT_R8G8B8A8_UNORM) return;   /* rows are R,G,B,A */
++    if (!o || o->fmt != VK_FORMAT_R8G8B8A8_UNORM || o->narrow) return;   /* rows are R,G,B,A (journey360: not halves) */
+     if (!rows || !w || !h || x + w > o->w || y + h > vk_rs_lh(o)) return;
+     vk_eng_cc_apply(o, surface);   /* hw24: the rest of the image cleared, as asked before these rows */
+     if (o->lh) { vk_rs_upload(o, x, y, w, h, rows, row_bytes); return; }   /* hw61 */
+@@ -3885,7 +4006,13 @@ static void vk_eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
+             for (u32 row = 0; row < h; row++) {
+                 u32 r = vk_rs_dst_row(o, y + row);
+                 r = r < r0 ? 0u : r >= r1 ? r1 - r0 - 1u : r - r0;
+-                memcpy((u8*)out + (size_t)row * out_pitch, (const u8*)st->ptr + (size_t)r * tight, tight);
++                const u8* src = (const u8*)st->ptr + (size_t)r * tight;
++                if (o->narrow) {   /* journey360: back to the half floats the engine reads (8 bytes a pixel) */
++                    u16* d = (u16*)((u8*)out + (size_t)row * out_pitch);
++                    for (u32 k = 0; k < w * 4u; k++) d[k] = vk_u8_half(src[k], (k & 3u) != 3u);
++                    continue;
++                }
++                memcpy((u8*)out + (size_t)row * out_pitch, src, tight);
+             }
+         }
+     }
+@@ -3950,8 +4077,8 @@ static u32 vk_eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h,
+         vk_find_memory_type(req.memoryTypeBits, 0, &type)) goto fail;
+     VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                  .allocationSize = req.size, .memoryTypeIndex = type };
+-    if (pvkAllocateMemory(s_vk.device, &mai, NULL, &o->im.mem) != VK_SUCCESS ||
+-        pvkBindImageMemory(s_vk.device, o->im.img, o->im.mem, 0) != VK_SUCCESS ||
++    if (pvkAllocateMemory(s_vk.device, &mai, NULL, &o->im.mem) != VK_SUCCESS) { vk_mem_refused(); goto fail; }
++    if (pvkBindImageMemory(s_vk.device, o->im.img, o->im.mem, 0) != VK_SUCCESS ||
+         vk_eng_make_view(o->im.img, vf, mips, vk_remap(remap, rsx_fmt), cube, &o->im.view))
+         goto fail;
+     o->kind = VK_ENG_TEXTURE; o->fmt = vf; o->w = w; o->h = h; o->cube = (u8)cube; o->mips = mips;
+@@ -4074,6 +4201,7 @@ static u32 vk_eng_color_snapshot(void* user, u32 surface)
+     }
+     o->kind = VK_ENG_COLOR; o->snapshot = 1;
+     o->fmt = t->fmt; o->bpp = t->bpp; o->w = t->w; o->h = t->h;
++    o->narrow = t->narrow;   /* journey360: the copy holds rgb / S as its target does */
+     if (vk_begin()) { vk_eng_release(user, hd); return 0; }
+     vk_barrier_image(o->im.img, VK_IMAGE_ASPECT_COLOR_BIT,
+                      reused ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED);
+@@ -4241,14 +4369,15 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
   * B = 0 (the stencil byte), A = bits 23..16 (rsx_draw_engine.h, depth_as_color).
   * The shader works in whole vectors and floats alone: xost has no bitwise operations and lowers no component taken
   * out of a vector into arithmetic (vulkan4xenon:docs/ROADMAP.md, milestone 14 step 5). round(d * 0xFFFFFF) in float
@@ -1468,7 +2009,7 @@ index cbbac65c..2579d6b3 100644
      "    float4 hi = floor(v * 0.0000152587890625);\n"
      "    float4 rest = v - hi * 65536.0;\n"
      "    float4 mid = floor(rest * 0.00390625);\n"
-@@ -4535,7 +4552,13 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
+@@ -4535,7 +4664,13 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
   * War: Ascension selects ~740 distinct fragment programs in its first level on
   * top of the menu's; with 512 slots every later pipeline failed silently and the
   * level drew nothing but its clears. */
@@ -1482,7 +2023,400 @@ index cbbac65c..2579d6b3 100644
  #define VK_ENG_TOPOLOGIES 5
  #define VK_ENG_FB_CACHE   64
  
-@@ -6820,7 +6843,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -4555,6 +4690,18 @@ typedef struct vk_eng_pipe {
+     /* forever360 (hw34): the variants for vertices as the guest's arrays (vk_eng_draw_native), by layout */
+     struct { unsigned long long sig; int failed; VkPipeline v[VK_ENG_TOPOLOGIES]; } nv[4];
+     u32                 n_nv;
++    /* journey360: scaled RGBA8 for half-float targets (vk_hdr_k). An engine pipeline keeps its programs as given, to
++     * build a twin that multiplies the units sampling a narrowed target by S (vk_hdr_pipe); twins are pipelines of
++     * their own the engine never names, released with the one they came from. */
++    char*               src_vs;
++    char*               src_ps;
++    rsx_vertex_layout_plan* src_layout;
++    rsx_be_format       src_rt;
++    u8                  is_twin;
++    u8                  hdr_out;         /* writes rgb / S */
++    u8                  rt_narrow;       /* built for a narrowed target */
++    u32                 n_twin;
++    struct { u32 key; u16 h; } twin[6];  /* key: the units x S, and bit 16 a narrowed target; h 0: none could be made */
+ } vk_eng_pipe;
+ 
+ static vk_eng_pipe s_epipe[VK_ENG_MAX_PIPE];
+@@ -4590,6 +4737,71 @@ static struct {
+ /* forever360, Xenos mode: a scratch depth for each size drawn without a fitting zeta (vk_eng_xenos_scratch_depth). */
+ enum { VK_XSCRATCH = 4 };
+ static struct { vk_image im; u32 w, h; } s_xscratch[VK_XSCRATCH];
++
++/* journey360 (sixth console boot, 2026-12-18): the engine's images by what they are, in the device's own sizes
++ * (vkGetImageMemoryRequirements), every 600 flips and at the first refusals. The sixth boot ran out of memory as the
++ * title's first frame began, with render targets, their feedback copies, depth read as colour and textures made at
++ * once. On the backend's thread, which alone changes s_eobj. */
++/* journey360 (sixth console boot): J360_GPU_MEM_LIST=1 lists each image of 1 MB or more under the report. */
++static int s_mem_list = -1;
++static void vk_mem_report(const char* why)
++{
++    if (s_mem_list < 0) { const char* e = getenv("J360_GPU_MEM_LIST"); s_mem_list = e && *e == '1'; }
++    enum { K_TEX, K_COLOR, K_SNAP, K_DCONV, K_DEPTH, K_POOL, K_SCRATCH, K_N };
++    static const char* const name[K_N] = { "textures", "colour targets", "feedback copies", "depth as colour",
++                                           "depth targets", "copy pool", "scratch" };
++    u64 bytes[K_N] = { 0 };
++    u32 n[K_N] = { 0 };
++    u64 tex_big = 0;   /* textures of 1 MB or more */
++    u32 n_big = 0;
++    if (!s_vk.device) return;
++    VkMemoryRequirements req;
++    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++) {
++        const vk_eng_obj* o = &s_eobj[i];
++        if (o->kind == VK_ENG_FREE || o->kind == VK_ENG_VIEW || !o->im.img || !o->im.mem) continue;
++        const int k = o->kind == VK_ENG_TEXTURE ? K_TEX : o->kind == VK_ENG_DEPTH ? K_DEPTH
++                    : o->dconv ? K_DCONV : o->snapshot ? K_SNAP : K_COLOR;
++        pvkGetImageMemoryRequirements(s_vk.device, o->im.img, &req);
++        bytes[k] += req.size;
++        n[k]++;
++        if (k == K_TEX && req.size >= (1u << 20)) { tex_big += req.size; n_big++; }
++        if (s_mem_list && req.size >= (1u << 20))
++            fprintf(stderr, "[mem]   %s %u: %ux%u format %d, %.1f MB%s\n", name[k], i, o->w, o->h, (int)o->fmt,
++                    (double)req.size / 1048576.0, o->cube ? " (cube)" : "");
++    }
++    for (u32 i = 0; i < s_snap_pool_n; i++)
++        if (s_snap_pool[i].im.img) {
++            pvkGetImageMemoryRequirements(s_vk.device, s_snap_pool[i].im.img, &req);
++            bytes[K_POOL] += req.size; n[K_POOL]++;
++        }
++    for (u32 i = 0; i < VK_XSCRATCH; i++)
++        if (s_xscratch[i].im.img) {
++            pvkGetImageMemoryRequirements(s_vk.device, s_xscratch[i].im.img, &req);
++            bytes[K_SCRATCH] += req.size; n[K_SCRATCH]++;
++        }
++    if (s_e2.scratch_depth.img) {
++        pvkGetImageMemoryRequirements(s_vk.device, s_e2.scratch_depth.img, &req);
++        bytes[K_SCRATCH] += req.size; n[K_SCRATCH]++;
++    }
++    char line[400];
++    size_t m = 0;
++    u64 all = 0;
++    for (int k = 0; k < K_N; k++) {
++        all += bytes[k];
++        m += (size_t)snprintf(line + m, sizeof line - m, "%s%s %u (%.1f MB)", k ? ", " : "", name[k], n[k],
++                              (double)bytes[k] / 1048576.0);
++        if (m >= sizeof line) { m = sizeof line - 1; break; }
++    }
++    fprintf(stderr, "[mem] gpu images at flip %u (%s): %.1f MB: %s; textures of 1 MB+: %u (%.1f MB)\n", s_cap.flips, why,
++            (double)all / 1048576.0, line, n_big, (double)tex_big / 1048576.0);
++}
++
++static void vk_mem_refused(void)
++{
++    static u32 refused;
++    if (++refused <= 2) vk_mem_report(refused == 1 ? "first image refused" : "second image refused");
++}
++
+ static u32 s_xscratch_next;
+ 
+ #define VK_ENG_SAMP_CACHE 64
+@@ -4804,15 +5016,15 @@ static u32 vk_eng_cube_units(const char* ps_hlsl)
+     return mask;
+ }
+ 
+-static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
+-                                  const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
+-                                  u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
++static u32 vk_eng_pipeline_create_x(void* user, const char* vs_hlsl, const char* ps_hlsl,
++                                    const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
++                                    u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
+ {
+     (void)user;
+     /* Same gate as Metal: no guest programs, no engine pipelines. */
+     if (!s_g.on || !vs_hlsl || !ps_hlsl || !rs || !layout || !vertex_stride) return 0;
+     u32 rt_bpp;
+-    const VkFormat cf = vk_eng_format(rt_fmt, &rt_bpp);
++    const VkFormat cf = vk_eng_target_format(rt_fmt, &rt_bpp, NULL);   /* journey360: as the target was made */
+     if (vk_eng_rt_index(cf) < 0) {
+         if (!(s_e2.warned & 1u)) { VK_LOG("engine: colour format %d not supported yet\n", (int)rt_fmt); s_e2.warned |= 1u; }
+         return 0;
+@@ -4874,6 +5086,214 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
+     return slot + 1u;
+ }
+ 
++
++/* ---- journey360: scaled RGBA8 for half-float targets ----------------------------------------------------------------
++ * A narrowed target (vk_eng_target_format) holds rgb / S (vk_hdr_k). A draw into one writes its colour so when its blend
++ * keeps that exact: blending is linear in the colours, so with the source and the destination both at 1/S the result
++ * is too, for factors that do not multiply one colour by the other. The multiplying forms (DST_COLOR on the source,
++ * SRC_COLOR on the destination with a ZERO source) take the colour as it is: src * (dst / S) is the product / S. Any
++ * other use of a colour as a factor is scaled anyway (approximate). */
++static int vk_hdr_scale_out(const rsx_be_render_state* rs)
++{
++    if (!rs->blend_enable) return 1;
++    if (rs->sf_rgb == 0x0306u) return 0;                       /* DST_COLOR */
++    if (rs->sf_rgb == 0x0000u && rs->df_rgb == 0x0300u) return 0;   /* ZERO, SRC_COLOR */
++    return 1;
++}
++/* "rsx_tex3.Sample(", "rsx_tex[3].SampleLevel(" ...: the unit, and where its call's '(' is; 0 for anything else
++ * (declarations, SampleCmp) */
++static int vk_hdr_sample_at(const char* p, u32* unit, const char** open)
++{
++    const char* q = p + 7;   /* past "rsx_tex" */
++    const int bracket = *q == '[';
++    if (bracket) q++;
++    if (*q < '0' || *q > '9') return 0;
++    u32 u = 0;
++    while (*q >= '0' && *q <= '9') u = u * 10u + (u32)(*q++ - '0');
++    if (bracket) { if (*q != ']') return 0; q++; }
++    if (strncmp(q, ".Sample", 7)) return 0;
++    q += 7;
++    if (!strncmp(q, "Bias", 4)) q += 4;
++    else if (!strncmp(q, "Level", 5)) q += 5;
++    else if (!strncmp(q, "Grad", 4)) q += 4;
++    if (*q != '(') return 0;
++    *unit = u;
++    *open = q;
++    return 1;
++}
++/* The fragment program with each sample of a unit in in_mask multiplied by S, and its colour divided by S when out:
++ * malloc'd, or NULL when nothing changed. *n_in: the samples changed. */
++static char* vk_hdr_rewrite(const char* ps, int out, u32 in_mask, u32* n_in)
++{
++    *n_in = 0;
++    const float k = vk_hdr_k();
++    const size_t len = strlen(ps);
++    size_t cap = len * 2u + 1024u;
++    char* o = (char*)malloc(cap);
++    if (!o) return NULL;
++    size_t n = 0;
++    char mul[64];
++    snprintf(mul, sizeof mul, "(float4(%.9g, %.9g, %.9g, 1.0) * ", (double)k, (double)k, (double)k);
++    const size_t mul_n = strlen(mul);
++    for (const char* p = ps; *p; ) {
++        u32 u;
++        const char* open;
++        if (in_mask && !strncmp(p, "rsx_tex", 7) && vk_hdr_sample_at(p, &u, &open) && u < 16u && ((in_mask >> u) & 1u)) {
++            int depth = 0;
++            const char* c = open;
++            for (; *c; c++) {
++                if (*c == '(') depth++;
++                else if (*c == ')' && !--depth) break;
++            }
++            if (!*c) { free(o); return NULL; }
++            const size_t call = (size_t)(c + 1 - p);
++            if (n + mul_n + call + 2u >= cap) { free(o); return NULL; }
++            memcpy(o + n, mul, mul_n); n += mul_n;
++            memcpy(o + n, p, call); n += call;
++            o[n++] = ')';
++            p = c + 1;
++            (*n_in)++;
++            continue;
++        }
++        if (n + 2u >= cap) { free(o); return NULL; }
++        o[n++] = *p++;
++    }
++    o[n] = 0;
++    if (out) {
++        /* the last "return EXPR;" before the function's closing brace, made a block that scales what it returns */
++        char* r = NULL;
++        for (char* q = strstr(o, "return "); q; q = strstr(q + 1, "return ")) r = q;
++        char* semi = r ? strchr(r, ';') : NULL;
++        const char* after = semi ? semi + 1 : NULL;
++        while (after && (*after == ' ' || *after == '\n' || *after == '\r' || *after == '\t')) after++;
++        if (!semi || !after || *after != '}') {
++            static int said;
++            if (!said) { said = 1; VK_LOG("engine: a fragment program's return not found: its colour not scaled for a narrowed target\n"); }
++            if (!*n_in) { free(o); return NULL; }
++            return o;
++        }
++        const int mrt = strstr(o, "struct PSOutput") != NULL;
++        const size_t expr = (size_t)(semi - (r + 7)), tcap = expr + 320u;
++        char* tail = (char*)malloc(tcap);
++        if (!tail) { free(o); return NULL; }
++        size_t t = (size_t)snprintf(tail, tcap, "{ %s _rsx_hdr = %.*s;", mrt ? "PSOutput" : "float4", (int)expr, r + 7);
++        if (mrt) {
++            for (u32 i = 0; i < 4u && t < tcap; i++) {
++                char m[40];
++                snprintf(m, sizeof m, "float4 t%u : SV_TARGET%u;", i, i);
++                if (strstr(o, m)) t += (size_t)snprintf(tail + t, tcap - t, " _rsx_hdr.t%u.rgb *= %.9g;", i, 1.0 / (double)k);
++            }
++        } else if (t < tcap) {
++            t += (size_t)snprintf(tail + t, tcap - t, " _rsx_hdr.rgb *= %.9g;", 1.0 / (double)k);
++        }
++        if (t < tcap) t += (size_t)snprintf(tail + t, tcap - t, " return _rsx_hdr; }");
++        const size_t head = (size_t)(r - o), rest = strlen(semi + 1);
++        if (t >= tcap || head + t + rest + 1u > cap) { free(tail); free(o); return NULL; }
++        memmove(o + head + t, semi + 1, rest + 1u);
++        memcpy(o + head, tail, t);
++        free(tail);
++    } else if (!*n_in) {
++        free(o);
++        return NULL;
++    }
++    return o;
++}
++static u32 s_hdr_twins, s_hdr_full;
++static u32 vk_eng_pipeline_create_in(void* user, const char* vs_hlsl, const char* ps_hlsl,
++                                     const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
++                                     u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count, u32 in_mask, int twin,
++                                     int force_narrow)
++{
++    if (!ps_hlsl || !rs) return 0;
++    u32 bpp;
++    int narrow = 0;
++    s_narrow_force = force_narrow;
++    (void)vk_eng_target_format(rt_fmt, &bpp, &narrow);
++    const int out = narrow && vk_hdr_k() != 1.0f && vk_hdr_scale_out(rs);
++    u32 n_in = 0;
++    char* ps2 = (out || in_mask) ? vk_hdr_rewrite(ps_hlsl, out, in_mask, &n_in) : NULL;
++    if ((out || n_in) && !ps2) {
++        static u32 said;
++        if (said++ < 4u) VK_LOG("engine: a fragment program not rewritten for a narrowed target: drawn unscaled\n");
++    }
++    const u32 h = vk_eng_pipeline_create_x(user, vs_hlsl, ps2 ? ps2 : ps_hlsl, rs, layout, vertex_stride, rt_fmt, rt_count);
++    s_narrow_force = -1;
++    free(ps2);
++    if (!h) return 0;
++    vk_eng_pipe* P = &s_epipe[h - 1];
++    P->hdr_out = (u8)(out && ps2);
++    P->is_twin = (u8)twin;
++    P->rt_narrow = (u8)narrow;
++    {   /* J360_HDR_LOG=1: each pipeline that writes a narrowed target or samples one */
++        static int lg = -1;
++        if (lg < 0) { const char* e = getenv("J360_HDR_LOG"); lg = e && *e == '1'; }
++        if (lg && (narrow || in_mask))
++            VK_LOG("hdr: pipeline %u%s: target %s, blend %u sf 0x%04X df 0x%04X eq 0x%04X (alpha sf 0x%04X df 0x%04X), "
++                   "colour %s, units x S 0x%04X (%u samples), %u targets, mask 0x%08X\n", h, twin ? " (twin)" : "",
++                   narrow ? "narrowed" : "other", (unsigned)rs->blend_enable, (unsigned)rs->sf_rgb, (unsigned)rs->df_rgb,
++                   (unsigned)rs->eq_rgb, (unsigned)rs->sf_a, (unsigned)rs->df_a,
++                   narrow ? (P->hdr_out ? "scaled" : "AS IS") : "-", in_mask, n_in, rt_count, (unsigned)rs->color_mask);
++    }
++    if (!twin && vk_fp16_narrow() && vs_hlsl && layout) {   /* for a twin (any target: one sampling a narrowed one) */
++        P->src_vs = strdup(vs_hlsl);
++        P->src_ps = strdup(ps_hlsl);
++        P->src_layout = (rsx_vertex_layout_plan*)malloc(sizeof *layout);
++        if (P->src_layout) memcpy(P->src_layout, layout, sizeof *layout);
++        P->src_rt = rt_fmt;
++        if (!P->src_vs || !P->src_ps || !P->src_layout) {
++            free(P->src_vs); free(P->src_ps); free(P->src_layout);
++            P->src_vs = P->src_ps = NULL; P->src_layout = NULL;
++        }
++    }
++    return h;
++}
++static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
++                                  const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
++                                  u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
++{
++    return vk_eng_pipeline_create_in(user, vs_hlsl, ps_hlsl, rs, layout, vertex_stride, rt_fmt, rt_count, 0, 0, -1);
++}
++/* whether the object a unit is bound to holds rgb / S: a narrowed target, a copy of one, or a view of either */
++static int vk_hdr_obj_narrow(u32 hd)
++{
++    if (!hd || hd >= VK_ENG_MAX_OBJ) return 0;
++    const vk_eng_obj* o = &s_eobj[hd];
++    if (o->kind == VK_ENG_VIEW) {
++        if (!o->surface || o->surface >= VK_ENG_MAX_OBJ) return 0;
++        o = &s_eobj[o->surface];
++    }
++    return o->kind == VK_ENG_COLOR && o->narrow;
++}
++/* The pipeline a draw takes: P, or its twin for the narrowed units it samples now and the target it draws into */
++static vk_eng_pipe* vk_hdr_pipe(vk_eng_pipe* P)
++{
++    if (!P->src_ps) return P;
++    u32 m = 0;
++    if (vk_hdr_k() != 1.0f)
++        for (u32 u = 0; u < RSX_BE_MAX_TEXTURES && u < 16u; u++)
++            if (((s_e2.tex_mask >> u) & 1u) && vk_hdr_obj_narrow(s_e2.tex[u])) m |= 1u << u;
++    const vk_eng_obj* rt0 = s_eng_bound.nrt ? vk_eng_get(s_eng_bound.rt[0], VK_ENG_COLOR) : NULL;
++    const u32 tn = rt0 ? rt0->narrow : P->rt_narrow;
++    if (!m && tn == P->rt_narrow) return P;
++    const u32 key = m | tn << 16;
++    for (u32 i = 0; i < P->n_twin; i++)
++        if (P->twin[i].key == key) return P->twin[i].h ? &s_epipe[P->twin[i].h - 1] : P;
++    if (P->n_twin == sizeof P->twin / sizeof P->twin[0]) {
++        if (!s_hdr_full) VK_LOG("engine: a pipeline drew with narrowed targets in a seventh way: drawn as built\n");
++        s_hdr_full++;
++        return P;
++    }
++    const u32 h = vk_eng_pipeline_create_in(NULL, P->src_vs, P->src_ps, &P->rs, P->src_layout, P->stride, P->src_rt,
++                                            P->rt_count, m, 1, (int)tn);
++    if (h) s_hdr_twins++;
++    else VK_LOG("engine: the twin of a pipeline for narrowed targets (units 0x%04X, target %s) FAILED: drawn as built\n",
++                m, tn ? "narrowed" : "half floats");
++    P->twin[P->n_twin].key = key;
++    P->twin[P->n_twin].h = (u16)h;
++    P->n_twin++;
++    return h ? &s_epipe[h - 1] : P;
++}
++
+ static void vk_eng_pipeline_release(void* user, u32 pipeline)
+ {
+     (void)user;
+@@ -4888,8 +5308,14 @@ static void vk_eng_pipeline_release(void* user, u32 pipeline)
+     if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
+     if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
+     free(P->vpmap);
++    free(P->src_vs); free(P->src_ps); free(P->src_layout);   /* journey360 */
++    u16 twins[6];
++    const u32 nt = P->n_twin;
++    for (u32 i = 0; i < nt; i++) twins[i] = P->twin[i].h;
+     memset(P, 0, sizeof *P);
+     if (s_e2.pipeline == pipeline) s_e2.pipeline = 0;
++    for (u32 i = 0; i < nt; i++)
++        if (twins[i] && twins[i] != pipeline) vk_eng_pipeline_release(user, twins[i]);
+ }
+ 
+ /* forever360 (hw34): the Vulkan format of each RSX_BE_VF_*, its components' bytes and count (rsx_draw_engine.h) */
+@@ -5063,6 +5489,19 @@ static VkPipeline vk_eng_variant_nl(vk_eng_pipe* P, u32 topo_idx, const rsx_be_v
+             }
+             tblend = (rs->blend_mrt >> r) & 1u;
+         }
++        {   /* journey360: J360_SIM_XENOS_FLOAT_BLEND=1 refuses a blended draw into a half-float target as vulkan4xenon
++             * does on the console ("not supported: blending into float colour attachments"), for the PC replay */
++            static int sim = -1;
++            if (sim < 0) { const char* e = getenv("J360_SIM_XENOS_FLOAT_BLEND"); sim = e && *e == '1'; }
++            if (sim && tblend && P->rt_fmt == VK_FORMAT_R16G16B16A16_SFLOAT) {
++                if (!(s_e2.warned & 0x40000000u)) {
++                    VK_LOG("engine: refusing blends into half-float targets as on the console (J360_SIM_XENOS_FLOAT_BLEND)\n");
++                    s_e2.warned |= 0x40000000u;
++                }
++                *out = VK_NULL_HANDLE;
++                return VK_NULL_HANDLE;
++            }
++        }
+         if (tblend && !blendable) {
+             tblend = 0;
+             if (!(s_e2.warned & 256u)) {
+@@ -5545,9 +5984,12 @@ static int vk_eb_on(void)
+         if (!(rsx_hw35_off() & 33554432u)) { s_eb.vb_cap = 6u * mb; s_eb.ib_cap = 1u * mb; }
+     }
+     { const char* r = getenv("F360_VK_RINGS");   /* "<vertices>,<indices>,<uniforms>,<staging>" in MB, for measuring */
+-      unsigned a, b, c, d;
+-      if (r && sscanf(r, "%u,%u,%u,%u", &a, &b, &c, &d) == 4 && a && b && c && d) {
+-          s_eb.vb_cap = a * mb; s_eb.ib_cap = b * mb; s_eb.ub_cap = c * mb; s_eb.sb_cap = d * mb;
++      float a, b, c, d;   /* journey360: fractions of a MB too (uniforms 0.25), rounded to 64 KB */
++      if (r && sscanf(r, "%f,%f,%f,%f", &a, &b, &c, &d) == 4 && a > 0.0f && b > 0.0f && c > 0.0f && d > 0.0f) {
++          const VkDeviceSize k64 = 64u << 10;
++#define VK_RING_MB(x) ((((VkDeviceSize)((x) * 1048576.0f) + k64 - 1u) / k64) * k64)
++          s_eb.vb_cap = VK_RING_MB(a); s_eb.ib_cap = VK_RING_MB(b); s_eb.ub_cap = VK_RING_MB(c); s_eb.sb_cap = VK_RING_MB(d);
++#undef VK_RING_MB
+       } }
+     VkPhysicalDeviceProperties p;
+     pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
+@@ -6193,6 +6635,7 @@ static void vk_eng_draw_body(void* user, rsx_topology topology, const void* vert
+     if (topology < RSX_TOPOLOGY_POINTS || topology > RSX_TOPOLOGY_TRIANGLE_STRIP) { s_draw_skip = "topology"; return; }
+     vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
+     if (!P->used || stride != P->stride) { s_draw_skip = "stride"; return; }
++    P = vk_hdr_pipe(P);   /* journey360: the twin for narrowed targets sampled */
+     /* hw24: a target this draw samples that has a clear held (vk_eng_clear_color) is cleared first, in command order:
+      * before anything of this draw is recorded, as the clear may end the open pass and the batch. */
+     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++)
+@@ -6556,6 +6999,7 @@ static int vk_eng_draw_native(void* user, rsx_topology topology, const rsx_be_vl
+         return 0;
+     vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
+     if (!P->used) return 0;
++    P = vk_hdr_pipe(P);   /* journey360 */
+     const VkPipeline pipe = vk_eng_variant_nl(P, (u32)topology - 1u, nl);
+     if (!pipe) { s_nat_refused++; return 0; }
+     s_nat = nl; s_nat_st = streams; s_nat_pipe = pipe;
+@@ -6820,7 +7264,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      if (vk_create_image(&s_vk.depth, s_vk.depth_format, s_vk.width, s_vk.height,
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, s_vk.depth_aspect)) return -1;
@@ -1627,7 +2561,7 @@ index 35daebb3..29084bed 100644
  void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
  int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
 diff --git a/runtime/memory/vm.h b/runtime/memory/vm.h
-index 5d211273..ade1a9eb 100644
+index 5d211273..5017ff76 100644
 --- a/runtime/memory/vm.h
 +++ b/runtime/memory/vm.h
 @@ -52,6 +52,14 @@ extern "C" {
@@ -1654,7 +2588,18 @@ index 5d211273..ade1a9eb 100644
  #define VM_CB_STACK_REGION  0x00400000u      /* re-hosted callbacks run on the caller's stack; little used */
  #else
  #define VM_CB_STACK_REGION  0x01000000u
-@@ -367,6 +375,13 @@ static inline int32_t vm_commit_lazy(uint32_t addr, uint32_t size, int* fresh)
+@@ -349,6 +357,10 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
+     if (!VirtualAlloc(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE))
+         return CELL_ENOMEM;
+ #else
++#if defined(F360_CONSOLE) && defined(__linux__)
++    /* journey360: the test host's write tracking (rehost_linux64.c J360_WT_TEST), as the PC's above */
++    { extern void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes); rsx_wt_unprotect_range(addr, size); }
++#endif
+     if (vm__mprotect_pages(addr, size, PROT_READ | PROT_WRITE) != 0)
+         return CELL_ENOMEM;
+ #endif
+@@ -367,6 +379,13 @@ static inline int32_t vm_commit_lazy(uint32_t addr, uint32_t size, int* fresh)
  #if defined(F360_XSDK)
      extern int rh_commit_lazy(uint32_t addr, uint32_t size);
      if (VM_READY && rh_commit_lazy(addr, VM_ALIGN_UP(size, VM_PAGE_SIZE)) == 1) { *fresh = 1; return CELL_OK; }
@@ -1668,7 +2613,7 @@ index 5d211273..ade1a9eb 100644
  #endif
      return vm_commit(addr, size);
  }
-@@ -378,6 +393,10 @@ static inline void vm_decommit_lazy(uint32_t addr, uint32_t size)
+@@ -378,6 +397,10 @@ static inline void vm_decommit_lazy(uint32_t addr, uint32_t size)
  #if defined(F360_XSDK)
      extern void rh_decommit_lazy(uint32_t addr, uint32_t size);
      rh_decommit_lazy(addr, VM_ALIGN_UP(size, VM_PAGE_SIZE));
@@ -2419,7 +3364,7 @@ index 6d63141f..0d16e4c3 100644
      s_is_tot = 0; s_is_t0 = now;
  }
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index d3a3686c..7f77dbb0 100644
+index d3a3686c..07d28ad7 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -62,7 +62,7 @@ uint64_t spu_workload_fingerprint(const void* data, size_t n)
@@ -2477,7 +3422,7 @@ index d3a3686c..7f77dbb0 100644
  spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint)
  {
      for (unsigned i = 0; i < s_registry_count; i++)
-@@ -1034,16 +1073,17 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
+@@ -1034,16 +1073,18 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
  }
  #else
  #if defined(F360_XSDK) && !defined(F360_SPU_JOB_STACK)
@@ -2487,7 +3432,8 @@ index d3a3686c..7f77dbb0 100644
 +/* The test host measured 336 and 337 KB deep for the game's two job threads after 200 s (work/run/hw01r), and
 + * journey360's eight 334-336 KB to the intro (run 134). journey360 (2026-12-17): 1 MB, three times that, where 2 MB
 + * was: every thread's stack is committed memory, and the second console boot ran out of memory at the title. */
-+#define F360_SPU_JOB_STACK (1u << 20)
++/* journey360 (sixth console boot, 2026-12-18): 640 KB, 1.9 times the deepest measured; the title ran out of memory. */
++#define F360_SPU_JOB_STACK (640u << 10)
  #endif
  #if defined(F360_CONSOLE) && defined(__linux__)
  /* forever360's big-endian test host: how deep each SPU job thread's stack went, to size the console's (where a
@@ -2499,7 +3445,7 @@ index d3a3686c..7f77dbb0 100644
  static struct { uintptr_t lo, hi; volatile size_t done_depth; volatile int done; } s_spu_stacks[SPU_STACK_SLOTS];
  static unsigned s_spu_stack_count;
  
-@@ -1135,6 +1175,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+@@ -1135,6 +1176,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
      int image_id = 0;
      for (unsigned i = 0; i < s_registry_count; i++)
          if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }

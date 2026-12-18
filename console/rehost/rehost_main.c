@@ -192,7 +192,7 @@ static int flip_at_present(void)
 }
 /* The renderer's stack: the HLSL and Xenos rewriters and vulkan4xenon run on it. xsdk commits a thread's stack
  * whole; the heartbeat reports how deep it went (paint_stack). */
-enum { RENDER_STACK = 2u << 20 };
+enum { RENDER_STACK = 512u << 10 };   /* journey360 (sixth console boot): 2 MB before; the heartbeat says 46 KB used */
 /* How long the boot waits for the renderer before entering the game anyway. */
 enum { RENDER_WAIT_MS = 20000 };
 
@@ -489,6 +489,8 @@ static void time_report(void)
                             t->heap_pages + t->pool_pages + t->page_table_pages + t->cache_pages) / 256u,
                            mm.total_physical_pages / 256u);
         } }
+    {   extern void rh_guest_commit_report(void);   /* journey360 (sixth boot): committed guest memory by range */
+        rh_guest_commit_report(); }
 #endif
 }
 
@@ -783,8 +785,45 @@ static void* watchdog(void* arg)
     return NULL;
 }
 
+#if defined(F360_XSDK)
+/* journey360 (sixth console boot): j360_env.txt beside default.xex, one NAME=value a line (# starts a comment), set
+ * before the built-in defaults (f360_defaults.h), which a variable already set overrides: switches for a console run
+ * without a rebuild (J360_TEX_RELEASE=0, J360_FP16_TARGETS=16, ...). Logged once the log is up. */
+static char s_env_file_log[512];
+static void j360_env_file(void)
+{
+    FILE* f = fopen("j360_env.txt", "r");
+    if (!f) return;
+    char line[256];
+    size_t used = 0;
+    while (fgets(line, sizeof line, f)) {
+        char* p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '#' || *p == '\r' || *p == '\n' || !*p) continue;
+        char* eq = strchr(p, '=');
+        if (!eq || eq == p) continue;
+        *eq = 0;
+        char* v = eq + 1;
+        size_t n = strlen(v);
+        while (n && (v[n - 1] == '\r' || v[n - 1] == '\n' || v[n - 1] == ' ' || v[n - 1] == '\t')) v[--n] = 0;
+        char* k = p + strlen(p);
+        while (k > p && (k[-1] == ' ' || k[-1] == '\t')) *--k = 0;
+        setenv(p, v, 1);
+        if (used < sizeof s_env_file_log - 2u) {
+            const int w = snprintf(s_env_file_log + used, sizeof s_env_file_log - used, "%s%s=%s", used ? " " : "", p, v);
+            if (w > 0) used += (size_t)w < sizeof s_env_file_log - used ? (size_t)w : sizeof s_env_file_log - used - 1u;
+        }
+    }
+    fclose(f);
+    if (!used) snprintf(s_env_file_log, sizeof s_env_file_log, "(nothing set)");
+}
+#endif
+
 int main(int argc, char** argv)
 {
+#if defined(F360_XSDK)
+    j360_env_file();
+#endif
     f360_apply_env_defaults();
 #if defined(F360_XSDK)
     /* The console: everything beside the XEX (game:\), the disc's files in disc\ (PS3_GAME\USRDIR\...). The guest
@@ -797,6 +836,7 @@ int main(int argc, char** argv)
     (void)argc; (void)argv;
     ps3_stdio_init();
     rh_install_fault_handler();
+    if (s_env_file_log[0]) xsdk_log_write("[rehost] j360_env.txt: %s", s_env_file_log);
     {   extern void rh_memory_init(void);   /* platform/rehost_xsdk.c: memory on first touch, if its self-test passes */
         rh_memory_init(); }
     f360_watch_start();

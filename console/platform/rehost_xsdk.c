@@ -237,6 +237,36 @@ void rh_report_ranges(void)
                        k_rsx_spans[i].size, (unsigned)s_rsx_status[i]);
 }
 
+/* journey360 (sixth console boot, 2026-12-18): the guest memory committed in each range (NtQueryVirtualMemory over
+ * its regions), in MB, with the time's [mem] lines. The sixth boot ran out at the title with "virtual" at 322 MB, of
+ * which newlib's heap held ~21: this says which guest ranges hold the rest (file reads and the runtime commit pages
+ * explicitly as well as the demand commits). At most 8192 regions a report. */
+void rh_guest_commit_report(void)
+{
+    static const char* const name[N_RANGES] = { "eboot", "hle", "spu-ls", "spu-seg", "tls", "scratch", "main-stack",
+                                                "user", "stacks", "labels", "rsx" };
+    char line[400];
+    size_t n = 0;
+    uint64_t all = 0;
+    unsigned queries = 0;
+    for (unsigned i = 0; i < N_RANGES && n < sizeof line; i++) {
+        const uint32_t lo = k_ranges[i].addr, hi = lo + k_ranges[i].size;
+        uint64_t got = 0;
+        for (uint32_t a = lo; a < hi && queries < 8192u; queries++) {
+            MEMORY_BASIC_INFORMATION mbi;
+            if (!NT_SUCCESS(NtQueryVirtualMemory(a, &mbi, 0)) || !mbi.region_size) break;
+            const uint32_t end = mbi.base_address + mbi.region_size;
+            if (end <= a) break;
+            if (mbi.state == MEM_COMMIT) got += (uint64_t)((end < hi ? end : hi) - a);
+            a = end;
+        }
+        all += got;
+        n += (size_t)snprintf(line + n, sizeof line - n, " %s %.1f", i < sizeof name / sizeof name[0] ? name[i] : "?",
+                              (double)got / 1048576.0);
+    }
+    xsdk_log_write("[mem] guest committed MB:%s (all %.1f, %u queries)", line, (double)all / 1048576.0, queries);
+}
+
 /* vm_commit (vm.h): commit pages in a reserved range; recommitting is harmless. */
 /* hw42: the draw engine's write tracking (rsx_draw_engine.c): pages made read-only and back; its fault comes to
  * rh_fault_handler. */
@@ -253,6 +283,23 @@ int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
                                                &old, 0);
     return NT_SUCCESS(st) ? 0 : -1;
 }
+/* journey360 (sixth console boot): a texture's pages given back once uploaded (rsx_draw_engine.c eng_tex_release),
+ * and a zero page committed in one's place when it is touched again. RSX local memory is reserved in 4 KB pages
+ * (k_ranges); a 64 KB page is never given back. */
+static int s_rel_ok;   /* journey360: wt_release_test passed (f360_wt_init, inaccessible-page tracking only) */
+int f360_wt_release(uint32_t ea, uint32_t bytes)
+{
+    if (!s_rel_ok || rh_large_at(ea) || (ea & 0xFFFu) || (bytes & 0xFFFu) || !bytes) return -1;
+    void* base = (void*)(uintptr_t)ea;
+    uint32_t size = bytes;
+    return NT_SUCCESS(NtFreeVirtualMemory(&base, &size, MEM_DECOMMIT, 0)) ? 0 : -1;
+}
+int f360_wt_recommit(uint32_t ea)
+{
+    void* base = (void*)(uintptr_t)(ea & ~0xFFFu);
+    uint32_t size = 0x1000u;
+    return NT_SUCCESS(NtAllocateVirtualMemory(&base, &size, MEM_COMMIT, PAGE_READWRITE, 0)) ? 0 : -1;
+}
 /* hw43: the whole console path checked once before the draw engine relies on it (hw42 had it run first on the game's
  * own pages): a page of its own made read-only, written by title code, the fault taken by rh_fault_handler (made
  * writable again, the store run again), the value read back. Timed in timebase ticks (49.875 MHz): one protect call,
@@ -264,6 +311,7 @@ int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
  * 64 KB page. Write tracking stays on the first variant's answer (the one the engine's use is like). A store that
  * keeps faulting after its page was made writable again is stepped over (rh_fault_handler), so no variant can loop. */
 static volatile uint32_t s_wt_test_page, s_wt_test_bytes, s_wt_test_faults, s_wt_test_skips;
+static volatile uint32_t s_wt_test_release;   /* journey360: wt_release_test's faults commit the page again */
 typedef struct { volatile uint32_t* w; uint32_t value; uint32_t t0, t1; } wt_writer;
 static uint32_t wt_writer_entry(void* c)
 {
@@ -352,6 +400,62 @@ static int wt_variant(const char* name, unsigned how)
     if (wrote || !(how & WTV_OTHER_CORE)) (void)NtFreeVirtualMemory(&base, &size, MEM_RELEASE, 0);
     return ok;
 }
+/* journey360 (sixth console boot): the draw engine gives back the guest pages of textures it has uploaded (rsx_draw_engine.c
+ * eng_tex_release: decommitted, f360_wt_release) and commits a zero page again when anything touches one (the fault
+ * rsx_wt_fault takes, f360_wt_recommit). Checked once on a page of its own before it is used: a read and then a write of
+ * a decommitted page, each one fault, the page back as zeros. Failing leaves the release off. */
+static int wt_release_test(void)
+{
+    void* base = NULL;
+    uint32_t size = 0x1000u;
+    if (!NT_SUCCESS(NtAllocateVirtualMemory(&base, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0)) || !base) {
+        xsdk_log_write("[wt] self-test, texture pages given back: no memory to test on");
+        return 0;
+    }
+    volatile uint32_t* const w = (volatile uint32_t*)base;
+    const uint32_t ea = (uint32_t)(uintptr_t)base;
+    w[0] = 0xF360F360u;
+    w[1] = 0x11111111u;
+    xsdk_log_write("[wt] self-test, texture pages given back: at 0x%08X; next its decommit, a read and a write", (unsigned)ea);
+    void* db = base;
+    uint32_t ds = 0x1000u;
+    const uint32_t t0 = rh_tb();
+    const int dec = NT_SUCCESS(NtFreeVirtualMemory(&db, &ds, MEM_DECOMMIT, 0));
+    const uint32_t t1 = rh_tb();
+    uint32_t r = 0xDEADBEEFu, f_read = 0, f_write = 0, t2 = 0, t3 = 0;
+    int dec2 = 0;
+    s_wt_test_faults = 0;
+    s_wt_test_skips = 0;
+    if (dec) {
+        s_wt_test_release = 1;
+        s_wt_test_bytes = 0x1000u;
+        s_wt_test_page = ea;
+        __asm__ volatile("sync" ::: "memory");
+        t2 = rh_tb();
+        r = w[0];   /* faults: rh_fault_handler commits a zero page, the load runs again */
+        t3 = rh_tb();
+        f_read = s_wt_test_faults;
+        db = base;
+        ds = 0x1000u;
+        dec2 = NT_SUCCESS(NtFreeVirtualMemory(&db, &ds, MEM_DECOMMIT, 0));
+        __asm__ volatile("sync" ::: "memory");
+        if (dec2) w[1] = 0x43434343u;   /* faults the same way */
+        __asm__ volatile("sync" ::: "memory");
+        f_write = s_wt_test_faults - f_read;
+        s_wt_test_page = 0;
+        s_wt_test_release = 0;
+        __asm__ volatile("sync" ::: "memory");
+    }
+    const uint32_t skips = s_wt_test_skips;
+    const int ok = dec && dec2 && f_read == 1 && f_write == 1 && !skips && r == 0 && w[0] == 0 && w[1] == 0x43434343u;
+    xsdk_log_write("[wt] self-test, texture pages given back: %s; the decommit %s in %.1f us; the read %.1f us, %u "
+                   "faults, read 0x%08X; the write %u faults%s", ok ? "passed" : "FAILED", dec ? "succeeded" : "failed",
+                   (double)(t1 - t0) / 49.875, (double)(t3 - t2) / 49.875, (unsigned)f_read, (unsigned)r,
+                   (unsigned)f_write, skips ? ", stepped over after faulting again" : "");
+    size = 0;
+    (void)NtFreeVirtualMemory(&base, &size, MEM_RELEASE, 0);
+    return ok;
+}
 int f360_wt_init(uint32_t* lo, uint32_t* hi)
 {
     const int ok = wt_variant("as the engine protects (a page written first)", WTV_TOUCHED);
@@ -377,6 +481,8 @@ int f360_wt_init(uint32_t* lo, uint32_t* hi)
                        (unsigned)(RSX_LOCAL + 0x0DA00000u));
         *lo = RSX_LOCAL;
         *hi = RSX_LOCAL + 0x0DA00000u;   /* k_rsx_spans' end */
+        {   const char* e = getenv("J360_TEX_RELEASE");
+            s_rel_ok = !(e && e[0] == '0') && wt_release_test(); }
         return 0;
     }
     xsdk_log_write("[wt] self-test %s -> write tracking %s", ok ? "passed" : "FAILED", ok ? "on" : "off");
@@ -402,6 +508,46 @@ int rh_commit(uint32_t addr, uint32_t size)
         return -1;
     }
     return 0;
+}
+
+/* journey360 (sixth console boot, 2026-12-18): each thread's stack as it is made (xsdk_thread_create and _on,
+ * -Wl,--wrap in console/CMakeLists.txt; pthreads come through the first), with the running total and four return
+ * addresses (host; the image's symbols name them). A stack is committed whole for the thread's life, and the sixth boot's
+ * stacks reached 29 MB as the title loaded; 0 bytes is the .xex's default (1 MB). */
+static void rh_thread_stack_log(uint32_t stack_bytes, uint32_t hw)
+{
+    static volatile uint32_t n, total_kb;
+    const uint32_t kb = stack_bytes ? (stack_bytes + 1023u) >> 10 : 1024u;
+    const uint32_t all = __atomic_add_fetch(&total_kb, kb, __ATOMIC_RELAXED);
+    const uint32_t i = __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
+    uint32_t lr[4] = { 0 };
+    uint32_t frame = (uint32_t)(uintptr_t)__builtin_frame_address(0);
+    for (unsigned k = 0; k < 4; k++) {
+        const uint32_t next = *(volatile const uint32_t*)(uintptr_t)frame;
+        if (next <= frame || next - frame > 0x40000u) break;
+        lr[k] = *(volatile const uint32_t*)(uintptr_t)(next + 4);
+        frame = next;
+    }
+    xsdk_log_write("[mem] thread %u: stack %u KB%s (%u KB made in all), hardware thread %d, from %08X %08X %08X %08X",
+                   (unsigned)i, (unsigned)kb, stack_bytes ? "" : " (the default)", (unsigned)all, (int)hw,
+                   (unsigned)lr[0], (unsigned)lr[1], (unsigned)lr[2], (unsigned)lr[3]);
+}
+NTSTATUS __real_xsdk_thread_create(HANDLE* thread, uint32_t stack_bytes, XsdkThreadEntry entry, void* context);
+NTSTATUS __wrap_xsdk_thread_create(HANDLE* thread, uint32_t stack_bytes, XsdkThreadEntry entry, void* context);
+NTSTATUS __wrap_xsdk_thread_create(HANDLE* thread, uint32_t stack_bytes, XsdkThreadEntry entry, void* context)
+{
+    rh_thread_stack_log(stack_bytes, 0xFFFFFFFFu);
+    return __real_xsdk_thread_create(thread, stack_bytes, entry, context);
+}
+NTSTATUS __real_xsdk_thread_create_on(HANDLE* thread, uint32_t stack_bytes, XsdkThreadEntry entry, void* context,
+                                      uint32_t hardware_thread);
+NTSTATUS __wrap_xsdk_thread_create_on(HANDLE* thread, uint32_t stack_bytes, XsdkThreadEntry entry, void* context,
+                                      uint32_t hardware_thread);
+NTSTATUS __wrap_xsdk_thread_create_on(HANDLE* thread, uint32_t stack_bytes, XsdkThreadEntry entry, void* context,
+                                      uint32_t hardware_thread)
+{
+    rh_thread_stack_log(stack_bytes, hardware_thread);
+    return __real_xsdk_thread_create_on(thread, stack_bytes, entry, context, hardware_thread);
 }
 
 /* journey360 (2026-12-17): newlib's big blocks (its mmap path, xsdk sbrk.c __xsdk_heap_map; -Wl,--wrap in
@@ -1255,6 +1401,12 @@ static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third,
         extern int rsx_wt_fault_rw(uint32_t ea, int write);   /* hw47: reads too, for inaccessible pages */
         /* hw43: f360_wt_init's self-test (hw45: a read too, for an inaccessible page) */
         if (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes) {
+            if (s_wt_test_release) {   /* journey360: wt_release_test */
+                if (++s_wt_test_faults <= 3u && f360_wt_recommit(p1) == 0) return RH_CONTINUE_EXECUTION;
+                s_wt_test_skips++;
+                *(volatile uint32_t*)(uintptr_t)(ctx + 0x08) = rd32(ctx + 0x08) + 4u;
+                return RH_CONTINUE_EXECUTION;
+            }
             /* hw44: the variant's whole region made writable and the store run again; a store faulting a fourth time
              * in one variant, or one whose page can't be made writable, is stepped over (never the title's end) */
             if (++s_wt_test_faults <= 3u && f360_wt_protect(s_wt_test_page, s_wt_test_bytes, 0) == 0)

@@ -77,8 +77,16 @@ of the sound streams) are stored shortened, and the port finds them under those 
   game's own print routine crash, because the console places thread stacks at different addresses than a PS3. That
   routine is fixed, and the third boot's freeze was very likely the same crash.
   The fifth crashed to the dashboard after the logos: the game's code uses a few vector multiply instructions the
-  360's processor doesn't have (the PS3's does). This candidate replaces each of them with code that does the same
-  sums a different way.
+  360's processor doesn't have (the PS3's does). Each of them is now replaced with code that does the same sums
+  a different way.
+  The sixth stopped on a black screen after the logos: the title ran out of memory on its first frame. The game
+  keeps all of a level's textures in its own memory and the 360 kept a second copy of each for drawing; now the
+  game's copy of a texture is given back once it has been drawn from (it comes back as empty memory if the game
+  ever touches it again). The scene's high-range colour target is also stored at half the size, scaled so its
+  brightest light still fits, which also lets the 360 draw the blended effects (the title's light rays and clouds)
+  that it couldn't draw into the larger format. Smaller buffers and thread stacks save a few MB more.
+  If this candidate misbehaves, a `j360_env.txt` file beside `default.xex` can switch parts off without a new build:
+  `J360_TEX_RELEASE=0` keeps the game's texture copies, `J360_FP16_TARGETS=16` keeps the full-size colour target.
 - Next: console test results, then whatever they show.
 
 ## Credits

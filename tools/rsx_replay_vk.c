@@ -45,6 +45,8 @@ void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);
 int f360_wt_init(u32* lo, u32* hi) { (void)lo; (void)hi; return -1; }
 int f360_wt_protect(u32 ea, u32 bytes, int readonly) { (void)ea; (void)bytes; (void)readonly; return -1; }
 int f360_wt_noaccess(void) { return 0; }
+int f360_wt_release(u32 ea, u32 bytes) { (void)ea; (void)bytes; return -1; }   /* journey360: never asked here */
+int f360_wt_recommit(u32 ea) { (void)ea; return -1; }
 void gcm_words_report(unsigned flip) { (void)flip; }
 static rsx_backend* s_legacy_backend;
 void rsx_set_backend(rsx_backend* backend) { s_legacy_backend = backend; }

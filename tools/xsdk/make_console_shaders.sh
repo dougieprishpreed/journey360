@@ -17,7 +17,10 @@ XOST=/opt/journey360-xsdk/deps/xsdk/xenos-toolchain
 [ -x "$REPLAY/rsx_replay_vk" ] || bash "$ROOT/tools/xsdk/build_replay_vk.sh"
 rm -rf "$CACHE" "$REPLAY/$NAME" && mkdir -p "$CACHE" "$REPLAY/$NAME"
 cd "$REPLAY/$NAME"
-PS3RECOMP_VK_XENOS=1 PS3RECOMP_SPIRV_CACHE="$CACHE" "$REPLAY/rsx_replay_vk" "$CAP" "$REPLAY/$NAME" 100000 100000 \
+# journey360 (sixth console boot): the console narrows half-float targets (rsx_vulkan_backend.c vk_fp16_narrow), so its
+# programs are rewritten for them (rgb / S out, x S in: vk_hdr_rewrite); the replay does the same only when asked.
+PS3RECOMP_VK_XENOS=1 PS3RECOMP_SPIRV_CACHE="$CACHE" J360_FP16_TARGETS=${J360_FP16_TARGETS:-8} \
+	"$REPLAY/rsx_replay_vk" "$CAP" "$REPLAY/$NAME" 100000 100000 \
 	> "$REPLAY/$NAME/replay.log" 2>&1 || true
 tail -1 "$REPLAY/$NAME/replay.log"
 grep -a "not rewritten" "$REPLAY/$NAME/replay.log" | sort | uniq -c || true

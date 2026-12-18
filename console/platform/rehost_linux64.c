@@ -2,7 +2,10 @@
  * addresses below 4 GB; the code pool is an executable mapping there too. */
 #include "rehost.h"
 
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -34,10 +37,54 @@ void* rh_code_pool(size_t bytes, size_t* got)
 }
 
 void rh_code_flush(void* p, size_t bytes) { __builtin___clear_cache((char*)p, (char*)p + bytes); }
-/* forever360 (hw42): no write tracking on the test host (it runs no draw engine) */
-int f360_wt_init(uint32_t* lo, uint32_t* hi) { (void)lo; (void)hi; return -1; }
-int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly) { (void)ea; (void)bytes; (void)readonly; return -1; }
-int f360_wt_noaccess(void) { return 0; }
+/* forever360 (hw42): no write tracking on the test host (it runs no draw engine).
+ * journey360 (sixth console boot): J360_WT_TEST=1 tracks as the console does, for a run with the engine
+ * (RSX_REPLAY_CAPTURE): RSX local memory's pages made inaccessible (mprotect), a fault on any access taken by
+ * rsx_wt_fault_rw, and a texture's pages given back (rsx_draw_engine.c eng_tex_release) zeroed as the console's
+ * decommit leaves them, so a run shows what game code touches after a texture's upload and what it reads there. */
+static int s_wt_test = -1;
+static int wt_test(void)
+{
+    if (s_wt_test < 0) { const char* e = getenv("J360_WT_TEST"); s_wt_test = e && *e == '1'; }
+    return s_wt_test;
+}
+static struct sigaction s_wt_old;
+static void wt_segv(int sig, siginfo_t* si, void* uc)
+{
+    extern int rsx_wt_fault_rw(uint32_t ea, int write);
+    const uintptr_t a = (uintptr_t)si->si_addr;
+    if (a >= 0x20000000u && a < 0x2DA00000u && rsx_wt_fault_rw((uint32_t)a, 1)) return;   /* ours: run it again */
+    (void)sig; (void)uc;
+    sigaction(SIGSEGV, &s_wt_old, NULL);   /* not ours: the default again, and the access faults into it */
+}
+int f360_wt_init(uint32_t* lo, uint32_t* hi)
+{
+    if (!wt_test()) return -1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = wt_segv;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, &s_wt_old) != 0) return -1;
+    *lo = 0x20000000u;   /* RSX local memory, as the console's window (rehost_xsdk.c f360_wt_init) */
+    *hi = 0x2DA00000u;
+    fprintf(stderr, "[wt] test host: write tracking by inaccessible pages over 0x%08X-0x%08X (J360_WT_TEST)\n", *lo, *hi);
+    return 0;
+}
+int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
+{
+    return mprotect((void*)(uintptr_t)ea, bytes, readonly ? PROT_NONE : PROT_READ | PROT_WRITE) == 0 ? 0 : -1;
+}
+int f360_wt_noaccess(void) { return wt_test(); }
+int f360_wt_release(uint32_t ea, uint32_t bytes)
+{
+    if (!wt_test() || (ea & 0xFFFu) || (bytes & 0xFFFu) || !bytes) return -1;
+    void* p = (void*)(uintptr_t)ea;
+    if (mprotect(p, bytes, PROT_READ | PROT_WRITE) != 0) return -1;
+    memset(p, 0, bytes);   /* the bytes gone, as the console's decommit */
+    return mprotect(p, bytes, PROT_NONE) == 0 ? 0 : -1;
+}
+int f360_wt_recommit(uint32_t ea) { (void)ea; return wt_test() ? 0 : -1; }   /* zero already; the caller opens it */
 
 static uint32_t rd(const uint8_t* p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static void wr(uint8_t* p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
