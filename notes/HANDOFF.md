@@ -7,6 +7,8 @@ handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 ## PAUSED (2026-12-18)
 
 The user paused the project after the seventh console boot. Everything is committed and pushed (2b79ae3 and this note).
+When work resumes, the user may port Journey's PC version instead of this PS3 re-host. In that case this PS3 work moves
+to a branch of its own in the repo, and main starts the PC port. Ask which path before restarting anything below.
 Its logs are kept in work/console/boot7 (default.log, default.prev.log, f360_tail.txt, f360_watch.txt).
 
 - **Seventh boot** (D5681224): crashed to the dashboard after the logos. Out of memory again, during the title's load.
