@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "xsdk/jit.h"
 #include "xsdk/kernel.h"
@@ -432,6 +433,110 @@ void* __wrap___xsdk_heap_map(size_t size_bytes)
         }
     }
     return p;
+}
+
+/* journey360 (2026-12-17): GPU memory (xsdk_gpu_alloc: MmAllocatePhysicalMemoryEx, physically contiguous 64 KB pages;
+ * -Wl,--wrap in console/CMakeLists.txt): vulkan4xenon's images and write-combined buffers, xsdk's present buffers and
+ * shader microcode. The third console boot froze the whole console at the title, 37 MB free and falling as the title
+ * made its render targets (~19 MB with the HDR one) and textures (~23 MB); Cuphead360's island freeze stopped 26 ms
+ * into such an allocation at 30 MB free. Here:
+ *  - each block of 256 KB or more is logged with its callers and the KB live (the first 96, then each of 4 MB or
+ *    more, and every one that took 20 ms or more);
+ *  - the one being made shows in the watch file (f360_watch.c), so a freeze inside one says so;
+ *  - a block is refused (NULL, as when the kernel has none: vulkan4xenon answers VK_ERROR_OUT_OF_DEVICE_MEMORY, and
+ *    the draw engine releases idle textures and tries once more, or goes without that image) when it would leave
+ *    under J360_GPU_FLOOR_MB free (24) if it is 1 MB or more, under half that if smaller (the guest's own pages
+ *    still need room); J360_GPU_FLOOR_MB=0 turns the floor off. */
+volatile uint32_t g_j360_gpu_making_kb, g_j360_gpu_making_t0, g_j360_gpu_live_kb, g_j360_gpu_refused;
+enum { GPU_SLOTS = 8192 };   /* pointer -> KB, for the live figure (open addressing on the 64 KB page number) */
+static struct { volatile uint32_t page, kb; } s_gpu_blocks[GPU_SLOTS];
+static uint32_t gpu_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint32_t)(t.tv_sec * 1000u + t.tv_nsec / 1000000u); }
+static unsigned gpu_floor_mb(void)
+{
+    static int floor_mb = -1;
+    if (floor_mb < 0) { const char* e = getenv("J360_GPU_FLOOR_MB"); floor_mb = e && *e ? atoi(e) : 24; }
+    return (unsigned)floor_mb;
+}
+static __attribute__((noinline)) void gpu_callers(uint32_t lr[6])
+{
+    uint32_t frame = (uint32_t)(uintptr_t)__builtin_frame_address(0);
+    for (unsigned k = 0; k < 6; k++) {
+        const uint32_t next = *(volatile const uint32_t*)(uintptr_t)frame;
+        if (next <= frame || next - frame > 0x40000u) break;
+        lr[k] = *(volatile const uint32_t*)(uintptr_t)(next + 4);
+        frame = next;
+    }
+}
+volatile uint32_t* __real_xsdk_gpu_alloc(uint32_t size_bytes);
+void __real_xsdk_gpu_free(volatile uint32_t* memory);
+volatile uint32_t* __wrap_xsdk_gpu_alloc(uint32_t size_bytes)
+{
+    const uint32_t kb = ((size_bytes + 0xFFFFu) & ~0xFFFFu) >> 10;
+    unsigned free_mb = ~0u;
+    if (gpu_floor_mb()) {
+        const unsigned floor_mb = size_bytes >= (1u << 20) ? gpu_floor_mb() : gpu_floor_mb() / 2u;
+        MM_QUERY_STATISTICS_RESULT mm = { .size = sizeof mm };
+        if (NT_SUCCESS(MmQueryStatistics(&mm))) free_mb = mm.title.available_pages / 256u;
+        if (free_mb != ~0u && free_mb < floor_mb + (kb >> 10) + 1u) {
+            const uint32_t r = __atomic_add_fetch(&g_j360_gpu_refused, 1, __ATOMIC_RELAXED);
+            if (r <= 32 || (r & 255u) == 0) {
+                uint32_t lr[6] = { 0 };
+                gpu_callers(lr);
+                xsdk_log_write("[mem] gpu block of %u KB refused at %u MB free (floor %u MB, J360_GPU_FLOOR_MB; %u refused), "
+                               "from %08X %08X %08X %08X %08X %08X", (unsigned)kb, free_mb, floor_mb, (unsigned)r,
+                               (unsigned)lr[0], (unsigned)lr[1], (unsigned)lr[2], (unsigned)lr[3], (unsigned)lr[4],
+                               (unsigned)lr[5]);
+            }
+            return NULL;
+        }
+    }
+    const uint32_t t0 = gpu_ms();
+    g_j360_gpu_making_t0 = t0;
+    __atomic_store_n(&g_j360_gpu_making_kb, kb, __ATOMIC_RELEASE);
+    volatile uint32_t* p = __real_xsdk_gpu_alloc(size_bytes);
+    __atomic_store_n(&g_j360_gpu_making_kb, 0, __ATOMIC_RELEASE);
+    const uint32_t ms = gpu_ms() - t0;
+    if (!p) {
+        xsdk_log_write("[mem] gpu block of %u KB: none (%u ms; %u KB live)", (unsigned)kb, (unsigned)ms,
+                       (unsigned)g_j360_gpu_live_kb);
+        return p;
+    }
+    const uint32_t live = __atomic_add_fetch(&g_j360_gpu_live_kb, kb, __ATOMIC_RELAXED);
+    {   const uint32_t page = (uint32_t)(uintptr_t)p >> 16;
+        for (uint32_t i = 0, h = page * 2654435761u >> 19; i < GPU_SLOTS; i++, h = (h + 1u) & (GPU_SLOTS - 1u))
+            if (__atomic_compare_exchange_n(&s_gpu_blocks[h].page, &(uint32_t){ 0xFFFFFFFFu }, page, 0, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_RELAXED) ||   /* a freed slot, or an empty one */
+                __atomic_compare_exchange_n(&s_gpu_blocks[h].page, &(uint32_t){ 0 }, page, 0, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_RELAXED)) { s_gpu_blocks[h].kb = kb; break; } }
+    static volatile uint32_t n;
+    if (kb >= 256u || ms >= 20u) {
+        const uint32_t i = __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
+        if (i < 96 || kb >= 4096u || ms >= 20u) {
+            uint32_t lr[6] = { 0 };
+            gpu_callers(lr);
+            xsdk_log_write("[mem] gpu block %u: %u KB at %p in %u ms (%u KB live), from %08X %08X %08X %08X %08X %08X",
+                           (unsigned)i, (unsigned)kb, (void*)p, (unsigned)ms, (unsigned)live, (unsigned)lr[0],
+                           (unsigned)lr[1], (unsigned)lr[2], (unsigned)lr[3], (unsigned)lr[4], (unsigned)lr[5]);
+        }
+    }
+    return p;
+}
+void __wrap_xsdk_gpu_free(volatile uint32_t* memory)
+{
+    if (memory) {
+        const uint32_t page = (uint32_t)(uintptr_t)memory >> 16;
+        for (uint32_t i = 0, h = page * 2654435761u >> 19; i < GPU_SLOTS; i++, h = (h + 1u) & (GPU_SLOTS - 1u)) {
+            const uint32_t at = s_gpu_blocks[h].page;
+            if (at == page) {
+                __atomic_sub_fetch(&g_j360_gpu_live_kb, s_gpu_blocks[h].kb, __ATOMIC_RELAXED);
+                s_gpu_blocks[h].kb = 0;
+                __atomic_store_n(&s_gpu_blocks[h].page, 0xFFFFFFFFu, __ATOMIC_RELEASE);   /* a tombstone */
+                break;
+            }
+            if (!at) break;
+        }
+    }
+    __real_xsdk_gpu_free(memory);
 }
 
 void* rh_code_pool(size_t bytes, size_t* got)

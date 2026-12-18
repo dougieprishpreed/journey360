@@ -83,8 +83,11 @@ static const char* const k_f360_env_defaults[][2] = {
     /* rsx_vulkan_backend.c rsx_vulkan_backend_boot_card: at the renderer's set-up, eight colour bars put into the
      * target and read back after the upload and after the drawn present ("boot card:" lines), then DXT3 textures of
      * the game's sizes through its texture path, read back and sampled ("DXT check" lines, hw12's noise). The target
-     * is black again before any present: hw11-12 showed the bars until the game's first flip. */
-    { "F360_BOOT_CARD", "1" },
+     * is black again before any present: hw11-12 showed the bars until the game's first flip. journey360 (third
+     * console boot): off. Journey's logos show, so the present is proven, and the card's upload and read-back left
+     * two 4 MB staging buffers in the heap for the whole run (the title froze with 37 MB free); its magenta bar was
+     * the pink flash at boot. */
+    { "F360_BOOT_CARD", "0" },
     /* rsx_texture_layout.c rsx_texture_hash_log (F360_TEX_LOG=2): each texture's guest bytes and their decode, hashed
      * once ("[texhash]" lines), to compare with the PC's and the big-endian test host's, which match (hw12q1). Off
      * from hw29: every changed upload paid a byte-serial 64-bit hash of its bytes and of a second decode, and a log

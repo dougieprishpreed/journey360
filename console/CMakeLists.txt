@@ -242,7 +242,7 @@ else()
     target_link_libraries(f360 PRIVATE f360_rt)
     # journey360 (2026-12-17): newlib's big blocks through platform/rehost_xsdk.c's logger (the second console boot ran
     # out of memory at the title with 25 MB of them, whose owners its log didn't say)
-    target_link_options(f360 PRIVATE -Wl,--wrap=__xsdk_heap_map)
+    target_link_options(f360 PRIVATE -Wl,--wrap=__xsdk_heap_map -Wl,--wrap=xsdk_gpu_alloc -Wl,--wrap=xsdk_gpu_free)
     set_source_files_properties(rehost/rehost_xsdk.S PROPERTIES COMPILE_OPTIONS "-Wa,-mregnames")
     xsdk_add_xex(f360)
     # journey360: the console build's file is default.xex, the name it has beside the data. xsdk_add_xex names it after

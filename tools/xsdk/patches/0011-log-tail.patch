@@ -1,0 +1,42 @@
+journey360 (2026-12-17): xsdk_log_ring_tail, the log ring's last bytes for a watchdog to keep in a file of fixed
+size. The third console boot froze the whole console at the title; f360_watch.txt (rewritten in place) survived
+the power-off, the growing log file lost its last 4 s.
+
+--- a/include/xsdk/log.h
++++ b/include/xsdk/log.h
+@@ -34,6 +34,10 @@
+ // there's no memory for it: lines go straight to the file, as before.
+ bool xsdk_log_ring_start(size_t bytes);
+ void xsdk_log_pump(void);
++// journey360 (2026-12-17): the ring's last `bytes` (at most the ring's size), written to the file or not, copied into
++// `out`; the count copied, 0 before xsdk_log_ring_start. Lock-free, for a watchdog that keeps them where a power-off
++// can't lose them: the third console boot froze the whole console, and the log file, growing, lost its last 4 s.
++size_t xsdk_log_ring_tail(char *out, size_t bytes);
+ void xsdk_log_close(void);
+ 
+ #ifdef __cplusplus
+--- a/src/log.c
++++ b/src/log.c
+@@ -330,6 +330,22 @@
+ 	RtlLeaveCriticalSection(&pump_lock);
+ }
+ 
++size_t xsdk_log_ring_tail(char *out, size_t bytes)
++{
++	char *const memory = __atomic_load_n(&ring, __ATOMIC_ACQUIRE);
++	if (!memory || !bytes)
++		return 0;
++	const uint32_t head = __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE);
++	uint32_t length = bytes < ring_bytes ? (uint32_t)bytes : ring_bytes;
++	if (length > head)
++		length = head;
++	const uint32_t at = (head - length) & (ring_bytes - 1), room = ring_bytes - at;
++	const uint32_t first = length < room ? length : room;
++	memcpy(out, memory + at, first);
++	memcpy(out + first, memory, length - first);
++	return length;
++}
++
+ uint32_t xsdk_log_lines(void)
+ {
+ 	return __atomic_load_n(&log_lines, __ATOMIC_RELAXED);

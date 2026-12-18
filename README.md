@@ -68,8 +68,11 @@ of the sound streams) are stored shortened, and the port finds them under those 
   the 360's renderer no longer reads, is skipped, and the SPU job code is 11% smaller. The frame is drawn without
   that anti-aliasing and sharpening for now.
 - On the console: the first boot stopped at once (the space for the game's code was too small, fixed). The
-  second reached the title and ran out of memory there; this candidate needs about 50 MB less (no threads for the
-  skipped SPU work, smaller draw buffers and thread stacks, a smaller executable).
+  second reached the title and ran out of memory there; the next needed about 50 MB less (no threads for the
+  skipped SPU work, smaller draw buffers and thread stacks, a smaller executable). The third froze at the title,
+  still short of graphics memory: this candidate frees about 15 MB more in the renderer, refuses graphics memory
+  before the console runs out, and keeps the log's last lines in `f360_tail.txt` even when the console has to be
+  switched off.
 - Next: console test results, then whatever they show.
 
 ## Credits

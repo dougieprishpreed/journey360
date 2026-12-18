@@ -601,10 +601,22 @@ index 84a63708..746c3835 100644
      if (index >= CELL_GCM_MAX_REPORT_COUNT)
          return 0;
 diff --git a/libs/video/rsx_be_thread.c b/libs/video/rsx_be_thread.c
-index 5944a4a7..e0ffb0d6 100644
+index 5944a4a7..08fda275 100644
 --- a/libs/video/rsx_be_thread.c
 +++ b/libs/video/rsx_be_thread.c
-@@ -565,7 +565,9 @@ static u32 gather_vs(u8* dst, u32 cap)
+@@ -77,7 +77,11 @@ static int s_q_zero;   /* the queue is the platform's (aligned, cached): lines m
+ static unsigned long long s_px_tk[3], s_px_n, s_px_sampled, s_px_bytes[2];
+ 
+ enum {
++#if defined(F360_XSDK)
++    Q_BYTES = 3u << 20,             /* journey360 (third console boot, out of memory at the title): half, on the console */
++#else
+     Q_BYTES = 6u << 20,             /* hundreds of draws with their vertices: enough to keep the worker going */
++#endif
+     Q_ALIGN = 16u,
+     Q_BIG = Q_BYTES / 3u,           /* a draw bigger than this is made directly, the queue emptied first */
+ };
+@@ -565,7 +569,9 @@ static u32 gather_vs(u8* dst, u32 cap)
  }
  /* forever360 (hw36): the program's vertex block gathered first, so a draw's record is reserved at its size: hw35's
   * reserved the whole 7.5 KB block's room each draw (~900 a flip), of which the gather filled a few hundred bytes. */
@@ -1374,7 +1386,7 @@ index dc6ddd45..4e93fd99 100644
          u32 lo = control1 & 0xFFu;
          switch (lo) {
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index cbbac65c..6ec18751 100644
+index cbbac65c..2579d6b3 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -45,7 +45,7 @@
@@ -1386,7 +1398,59 @@ index cbbac65c..6ec18751 100644
  #  define RSX_VK_SDL 0
  #  define RSX_VK_DISPLAY 0
  #else
-@@ -4241,14 +4241,15 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
+@@ -3236,21 +3236,37 @@ static int vk_eng_upload_region(VkImage img, u32 layer, u32 mip, u32 x, u32 y,
+         if (b != -2) return b;
+     }
+     /* Unbatched: #552's reused upload staging rather than a buffer created and
+-     * destroyed per region. */
+-    vk_buffer* const st = vk_stage_get(&s_up_stage, (VkDeviceSize)tight * rows, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
++     * destroyed per region. journey360 (third console boot): in bands of at
++     * most 1 MB of rows, so the staging buffer, kept for the whole run, stays
++     * 1 MB (it had grown to 4 MB for one upload). A data row is one texel row,
++     * or one row of 4x4 blocks: `h` texel rows over `rows` data rows (any
++     * other shape goes in one piece). J360_UPLOAD_BAND_KB: another band size,
++     * for testing (with VK_DRAW_BATCH=0 every upload takes this path). */
++    if (!rows) return 0;
++    static size_t cap;
++    if (!cap) { const char* e = getenv("J360_UPLOAD_BAND_KB"); cap = (e && atoi(e) > 0 ? (size_t)atoi(e) : 1024u) << 10; }
++    const u32 per = rows == h ? 1u : rows == (h + 3u) / 4u ? 4u : 0u;   /* texel rows a data row covers */
++    u32 band = rows;
++    if (per && (size_t)tight * rows > cap && tight <= cap) band = (u32)(cap / tight);
++    vk_buffer* const st = vk_stage_get(&s_up_stage, (VkDeviceSize)tight * band, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+     if (!st || !st->coherent) return -1;
+-    for (u32 y = 0; y < rows; y++)
+-        memcpy((u8*)st->ptr + (size_t)y * tight, (const u8*)src + (size_t)y * row_bytes, tight);
+-    int rc = vk_begin();
+-    if (!rc) {
+-        vk_barrier_image(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+-        VkBufferImageCopy region = {
+-            .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1 },
+-            .imageOffset = { (int32_t)x, (int32_t)y, 0 },
+-            .imageExtent = { w, h, 1 },
+-        };
+-        pvkCmdCopyBufferToImage(s_vk.cmd, st->buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+-        rc = vk_submit_and_wait();
++    int rc = 0;
++    for (u32 r0 = 0; r0 < rows && !rc; r0 += band) {
++        const u32 n = rows - r0 < band ? rows - r0 : band;
++        const u32 ty = r0 * per, th = !per ? h : n * per < h - ty ? n * per : h - ty;
++        for (u32 r = 0; r < n; r++)
++            memcpy((u8*)st->ptr + (size_t)r * tight, (const u8*)src + (size_t)(r0 + r) * row_bytes, tight);
++        rc = vk_begin();
++        if (!rc) {
++            vk_barrier_image(img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
++            VkBufferImageCopy region = {
++                .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1 },
++                .imageOffset = { (int32_t)x, (int32_t)(y + ty), 0 },
++                .imageExtent = { w, th, 1 },
++            };
++            pvkCmdCopyBufferToImage(s_vk.cmd, st->buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
++            rc = vk_submit_and_wait();
++        }
+     }
+     return rc;
+ }
+@@ -4241,14 +4257,15 @@ static int vk_eng_depth_readback(void* user, u32 depth, u32 x, u32 y, u32 w, u32
   * B = 0 (the stencil byte), A = bits 23..16 (rsx_draw_engine.h, depth_as_color).
   * The shader works in whole vectors and floats alone: xost has no bitwise operations and lowers no component taken
   * out of a vector into arithmetic (vulkan4xenon:docs/ROADMAP.md, milestone 14 step 5). round(d * 0xFFFFFF) in float
@@ -1404,7 +1468,7 @@ index cbbac65c..6ec18751 100644
      "    float4 hi = floor(v * 0.0000152587890625);\n"
      "    float4 rest = v - hi * 65536.0;\n"
      "    float4 mid = floor(rest * 0.00390625);\n"
-@@ -4535,7 +4536,13 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
+@@ -4535,7 +4552,13 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
   * War: Ascension selects ~740 distinct fragment programs in its first level on
   * top of the menu's; with 512 slots every later pipeline failed silently and the
   * level drew nothing but its clears. */
@@ -1418,6 +1482,18 @@ index cbbac65c..6ec18751 100644
  #define VK_ENG_TOPOLOGIES 5
  #define VK_ENG_FB_CACHE   64
  
+@@ -6820,7 +6843,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+     if (vk_create_image(&s_vk.depth, s_vk.depth_format, s_vk.width, s_vk.height,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, s_vk.depth_aspect)) return -1;
+-    if (vk_create_host_buffer(&s_vk.readback, (VkDeviceSize)s_vk.width * s_vk.height * 4u,
++    /* journey360 (third console boot): only where frames are read back (no_readback: the console without a dump
++     * path, vk_window_open), 3.6 MB of the console's heap otherwise */
++    if (!s_vk.no_readback &&
++        vk_create_host_buffer(&s_vk.readback, (VkDeviceSize)s_vk.width * s_vk.height * 4u,
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT)) return -1;
+     VK_PHASE("init: render pass");
+     if (vk_create_render_pass()) return -1;
 diff --git a/libs/video/tests/test_gcm_fifo_user_command.c b/libs/video/tests/test_gcm_fifo_user_command.c
 index cb5e741d..941e0301 100644
 --- a/libs/video/tests/test_gcm_fifo_user_command.c

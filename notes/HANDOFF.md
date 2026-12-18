@@ -98,6 +98,37 @@ interpreter, SPU work whose results nothing reads, and lifted code size.
   are unchanged (no need to run 360convert again). If memory runs short again, the `[mem]` lines say whose it is.
   Still to try then: the backend's 6 MB draw queue (rsx_be_thread.c Q_BYTES), textures one more mip level smaller
   (pssg_fit at 512 would save 8 MB more; a second level off the 1024+ ones ~21 MB, at a visible cost).
+- **Third console boot** (2CB17776): the logos, then a hard freeze at the title (held the power button after a
+  minute or two). default.log: free memory 335 MB (1 s) -> 231 (10 s) -> 122 (30 s) -> 40 (40 s: image 53, stacks
+  25, virtual 293, physical 66) -> 37 (41 s, the title's first frames); the file ends there, its last ~4 s lost at
+  the power-off. f360_watch.txt, rewritten in place, survived: records to #212 at 45.4 s (flip 659), every hardware
+  thread's pulse advancing, the mixer running, GPU fences landing, then nothing: the whole console stopped. The
+  guest was at its plateau by then (test host: 283 MB from flip ~650; run 136's F360_MEMMAP: RSX local 132 MB with
+  data, 0xC0000000 +8..+136 MB); what the title adds is GPU memory: its 16 render surfaces (~19 MB: two 1280x720
+  RGBA8, a 1280x720 FP16 of 7 MB, the bloom chain; replay rp29) and its textures (~23 MB of images, rp8).
+  Cuphead360's island freeze stopped 26 ms into a contiguous GPU allocation at 30 MB free: most likely the same here,
+  not proven (nothing logged GPU allocations). Changes:
+  - about 15 MB back, nothing visible: `F360_BOOT_CARD` off (f360_defaults.h; forever360's colour-bar check, whose
+    upload and read-back left two 4 MB staging buffers for the run; its magenta bar was the pink flash at boot); the
+    backend's frame read-back buffer made only where frames are read back (3.6 MB; the console reads none,
+    `no_readback`); unbatched texture uploads staged in bands of 1 MB (vk_eng_upload_region, `J360_UPLOAD_BAND_KB`
+    for tests); the backend thread's draw queue 3 MB on the console (rsx_be_thread.c Q_BYTES, 6 before).
+  - GPU memory watched (console/platform/rehost_xsdk.c wraps xsdk_gpu_alloc and xsdk_gpu_free, CMakeLists.txt):
+    `[mem] gpu block i: KB at p in ms (KB live), from LR...` for each block of 256 KB or more (the first 96, then
+    each of 4 MB+ or 20 ms+); f360_watch.txt's new line `gpu memory: making N KB (for ms), KB live, refused` (a freeze
+    inside an allocation shows as making); and a floor: a block that would leave under `J360_GPU_FLOOR_MB` (24) free,
+    under half that for blocks below 1 MB, is refused (`[mem] gpu block of N KB refused at M MB free`), so vulkan4xenon
+    answers out of device memory, and the draw engine releases idle textures and tries again or draws without.
+  - the log's last 16 KB in f360_tail.txt, rewritten in place at each watch record with new lines (xsdk patch 0011,
+    `xsdk_log_ring_tail`): a power-off keeps it (f360_tail.prev.txt: the run before).
+  - checked: replay rp30 (cap129, `VK_DRAW_BATCH=0 J360_UPLOAD_BAND_KB=16`: every upload in 16 KB bands) draws
+    its ten frames (720 to 1040, every 40, and the last) pixel for pixel as rp29 did (uploads whole).
+- Staged: E:\Apps\journey360\default.xex, SHA-256 9A66F3C6..., 32,489,472 bytes; the .prxb files and rehost.bin
+  are unchanged (no need to run 360convert again). After the next boot: default.log, f360_tail.txt and
+  f360_watch.txt. Still to try if the title is short of memory again: textures one more mip level smaller (~21 MB of
+  guest memory and their images, visible), the SPU job threads' stacks (1 MB each, measured 366 KB deep), the vertex
+  rings (8 MB a slot, three slots), glslang and SPIRV-Tools out of the image (6 MB of code; the console still
+  compiles shaders its pack lacks).
 - For the console: frame rate in the intro and walking, `[jobprof]` every 10 s and `[spu-interp]` every 60 s (it
   should stay near zero). Test-host shares of job time at the title: image 38 SandTextureBlit ~24%, image 5 cloth
   ~11%, image 8 ~9%, image 30 ~7%: the candidates for native rewrites once the console's own times are in.

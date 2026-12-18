@@ -57,6 +57,7 @@ enum {
     PULSES = 2 * XSDK_HARDWARE_THREADS,   /* 0-5 at the default priority, 6-11 raised */
     RAISED = 15,                          /* read back as +4 (GUIDE.md, Threads): above the audio feeder's +1 */
     RECORD = 2048, RING = 16,   /* hw50: 2 KB (hw49's 1 KB records cut the thread list short) */
+    TAIL_BYTES = 16384,         /* journey360: f360_tail.txt */
     NAMES = 96, NAMES_AT = RECORD * RING, NAMES_BYTES = 4096,
     TICK_MS = 200,
 };
@@ -177,8 +178,21 @@ static uint32_t watcher(void* context)
     for (unsigned i = 0; i < RING; i++) (void)pwrite(fd, b, sizeof b, (off_t)i * RECORD);
     write_names(fd);
     (void)fsync(fd);
-    xsdk_log_write("[watch] f360_watch.txt: a record every %u ms in a ring of %u, the log flushed every 100 ms",
-                   (unsigned)TICK_MS, (unsigned)RING);
+    /* journey360 (2026-12-17): the log's last 16 KB (xsdk patch 0011, xsdk_log_ring_tail) rewritten in place in
+     * f360_tail.txt whenever lines came, a file of fixed size like this one. The third console boot froze the whole
+     * console at the title; the log file, still growing, lost its last 4 s at the power-off, this file didn't. */
+    (void)rename("f360_tail.txt", "f360_tail.prev.txt");
+    const int tail_fd = open("f360_tail.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    static char tail[TAIL_BYTES];
+    if (tail_fd >= 0) {
+        memset(tail, ' ', sizeof tail);
+        tail[sizeof tail - 1] = '\n';
+        (void)pwrite(tail_fd, tail, sizeof tail, 0);
+        (void)fsync(tail_fd);
+    }
+    xsdk_log_write("[watch] f360_watch.txt: a record every %u ms in a ring of %u, the log flushed every 100 ms; "
+                   "the log's last %u KB in f360_tail.txt%s", (unsigned)TICK_MS, (unsigned)RING,
+                   (unsigned)(TAIL_BYTES >> 10), tail_fd >= 0 ? "" : " (can't open it)");
     uint32_t names_seen = 0, last_lines = 0;
     for (uint32_t seq = 1;; seq++) {
         (void)xsdk_thread_sleep(TICK_MS);
@@ -209,6 +223,13 @@ static uint32_t watcher(void* context)
         n = put(b, n, sizeof b, "  exceptions passed on %u (last %08X at %08X), demand commits %u\n",
                 (unsigned)g_f360_exc_passed, (unsigned)g_f360_exc_code, (unsigned)g_f360_exc_iar,
                 (unsigned)g_f360_demand_commits);
+        {   /* journey360 (2026-12-17): GPU memory (rehost_xsdk.c __wrap_xsdk_gpu_alloc): a block being made and for how
+             * long (a whole-console stop inside one shows here), the KB live, the blocks the floor refused */
+            extern volatile uint32_t g_j360_gpu_making_kb, g_j360_gpu_making_t0, g_j360_gpu_live_kb, g_j360_gpu_refused;
+            const uint32_t mk = g_j360_gpu_making_kb, t0 = g_j360_gpu_making_t0;
+            n = put(b, n, sizeof b, "  gpu memory: making %u KB (for %u ms), %u KB live, %u refused\n", (unsigned)mk,
+                    mk ? (unsigned)((uint32_t)now_ms() - t0) : 0u, (unsigned)g_j360_gpu_live_kb,
+                    (unsigned)g_j360_gpu_refused); }
         {   /* hw50: the GPU's progress (a swap's fence standing while swaps go on: the GPU stopped), the renderer, the
              * jobs. hw49's load stopped the whole console within 200 ms of a record that showed nothing amiss. */
             XsdkGpuStats gs;   /* hw51: the snapshot of present s_gpu_snap_n (f360_watch_gpu_tick) */
@@ -239,6 +260,15 @@ static uint32_t watcher(void* context)
         const uint32_t changed = s_names_changed;
         if (changed != names_seen) { names_seen = changed; write_names(fd); }
         (void)fsync(fd);
+        if (tail_fd >= 0 && lines != last_lines) {
+            size_t k = (size_t)snprintf(tail, sizeof tail, "#%u t %u ms, the log's last bytes (oldest first):\n",
+                                        (unsigned)seq, (unsigned)t);
+            k += xsdk_log_ring_tail(tail + k, sizeof tail - 1 - k);
+            if (k < sizeof tail) memset(tail + k, ' ', sizeof tail - k);
+            tail[sizeof tail - 1] = '\n';
+            (void)pwrite(tail_fd, tail, sizeof tail, 0);
+            (void)fsync(tail_fd);
+        }
         last_lines = lines;
     }
     return 0;
