@@ -108,8 +108,37 @@ int ps3_task_parked(uint32_t ea_elf)
 {
     return ea_elf && (ea_elf == s_parked_elf[0] || ea_elf == s_parked_elf[1]);
 }
+/* journey360 (fourth console boot): game code that depends on where the PS3 puts things, made to work where the
+ * console puts them. Always applied (each checked against the word it replaces).
+ *  - The SPU printf handler (thread "spu_printf_handler", 0x2A8D80): it splits the SPU's text at each newline,
+ *    p = strchr(line, '\n'), and goes on while p + 1 - buf < len, compared as signed 32-bit numbers. When the text
+ *    has no newline left, p is NULL, so p + 1 is 1, and 1 - buf (a buffer on its stack) is positive on a PS3 (stacks
+ *    from 0xD0000000), which ends the loop; on the console the stack is at 0x1D8xxxxx, the difference negative, and
+ *    the loop ran strchr on address 1 (the fourth boot: a fault, then the title ended badly). Its other test, cmpwi
+ *    r21,0 (p + 1 == 0), now tests p itself: the loop ends on NULL, as on a PS3, whatever the stack's address.
+ * J360_LAYOUT_PATCHES=0: none. */
+static void rh_layout_patches(void)
+{
+    const char* off = getenv("J360_LAYOUT_PATCHES");   /* 0: none, to see what they fix */
+    if (off && *off == '0') { fprintf(stderr, "[rehost] layout patches off (J360_LAYOUT_PATCHES=0)\n"); return; }
+    static const rh_word_patch k[] = {
+        { 0x002A8E40u, 0x2C150000u, 0x2C140000u },   /* cmpwi r21,0 -> cmpwi r20,0 */
+    };
+    for (unsigned i = 0; i < sizeof k / sizeof k[0]; i++) {
+        uint8_t* h = (uint8_t*)(uintptr_t)rh_host_code(k[i].va);
+        if (!h || be32(h) != k[i].old) {
+            fprintf(stderr, "[rehost] layout patch at 0x%08X: found 0x%08X, not 0x%08X -- not applied\n", k[i].va,
+                    h ? be32(h) : 0u, k[i].old);
+            continue;
+        }
+        put32(h, k[i].neu);
+    }
+    fprintf(stderr, "[rehost] layout patches: the SPU printf handler's loop ends as on a PS3 (0x2A8E40)\n");
+}
+
 static void rh_game_patches(void)
 {
+    rh_layout_patches();
     static const rh_word_patch k_mlaa[] = {
         { 0x0007A858u, 0x484074B9u, 0x60000000u },   /* bl 0x481D10 (set up) -> nop */
         { 0x0007A864u, 0x48407645u, 0x60000000u },   /* bl 0x481EA8 (start)  -> nop */

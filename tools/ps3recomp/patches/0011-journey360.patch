@@ -1627,10 +1627,34 @@ index 35daebb3..29084bed 100644
  void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
  int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
 diff --git a/runtime/memory/vm.h b/runtime/memory/vm.h
-index 5d211273..8e694507 100644
+index 5d211273..ade1a9eb 100644
 --- a/runtime/memory/vm.h
 +++ b/runtime/memory/vm.h
-@@ -367,6 +367,13 @@ static inline int32_t vm_commit_lazy(uint32_t addr, uint32_t size, int* fresh)
+@@ -52,6 +52,14 @@ extern "C" {
+ #define VM_SPU_BASE         0x08000000u
+ #define VM_STACK_BASE       0x1D800000u
+ #define VM_STACK_REGION     0x02000000u      /* 32 MB: guest stacks (each +1 MB for host code, sys_ppu_thread.c) */
++#elif defined(F360_CONSOLE) && defined(__linux__)
++/* journey360 (fourth console boot): the test host's guest stacks where the console's are. The PS3 and the PC put
++ * them at 0xD0000000, the console below 0x80000000, and game code can depend on the sign of a stack address: Journey's
++ * SPU printf handler (EBOOT 0x2A8E40, rehost.c rh_layout_patches) ended its loop on one and read address 1 on the
++ * console only. Here such code meets the console's addresses on the test host too. */
++#define VM_SPU_BASE         0x30000000u
++#define VM_STACK_BASE       0x1D800000u
++#define VM_STACK_REGION     0x02000000u
+ #else
+ #define VM_SPU_BASE         0x30000000u
+ #define VM_STACK_BASE       0xD0000000u
+@@ -64,7 +72,7 @@ extern "C" {
+ /* The top 16 MB of the stack region holds one private guest stack per host
+  * thread for HLE -> guest callbacks (ppu_guest_call). vm_stack_allocate()
+  * stops below it. */
+-#if defined(F360_XSDK)
++#if defined(F360_XSDK) || (defined(F360_CONSOLE) && defined(__linux__))
+ #define VM_CB_STACK_REGION  0x00400000u      /* re-hosted callbacks run on the caller's stack; little used */
+ #else
+ #define VM_CB_STACK_REGION  0x01000000u
+@@ -367,6 +375,13 @@ static inline int32_t vm_commit_lazy(uint32_t addr, uint32_t size, int* fresh)
  #if defined(F360_XSDK)
      extern int rh_commit_lazy(uint32_t addr, uint32_t size);
      if (VM_READY && rh_commit_lazy(addr, VM_ALIGN_UP(size, VM_PAGE_SIZE)) == 1) { *fresh = 1; return CELL_OK; }
@@ -1644,7 +1668,7 @@ index 5d211273..8e694507 100644
  #endif
      return vm_commit(addr, size);
  }
-@@ -378,6 +385,10 @@ static inline void vm_decommit_lazy(uint32_t addr, uint32_t size)
+@@ -378,6 +393,10 @@ static inline void vm_decommit_lazy(uint32_t addr, uint32_t size)
  #if defined(F360_XSDK)
      extern void rh_decommit_lazy(uint32_t addr, uint32_t size);
      rh_decommit_lazy(addr, VM_ALIGN_UP(size, VM_PAGE_SIZE));
@@ -2734,6 +2758,21 @@ index 457a9480..7df3f025 100644
  }
  
  /* ---------------------------------------------------------------------------
+diff --git a/runtime/syscalls/sys_memory.c b/runtime/syscalls/sys_memory.c
+index 050da50b..4cd326f4 100644
+--- a/runtime/syscalls/sys_memory.c
++++ b/runtime/syscalls/sys_memory.c
+@@ -26,8 +26,8 @@ uint32_t g_sys_mem_bump_ptr = 0;
+  * User allocations start above the executable region. Mapper addresses may
+  * carry high address bits; ordinary user allocations must not inherit them. */
+ #define SYS_MEM_ALLOC_BASE  0x10000000u
+-#if defined(F360_XSDK)
+-#define SYS_MEM_ALLOC_END   0x1D800000u   /* forever360: the console's stacks start here (vm.h) */
++#if defined(F360_XSDK) || (defined(F360_CONSOLE) && defined(__linux__))
++#define SYS_MEM_ALLOC_END   0x1D800000u   /* forever360: the console's stacks start here (vm.h; the test host's too) */
+ #else
+ #define SYS_MEM_ALLOC_END   0x20000000u
+ #endif
 diff --git a/tools/build_spu_workloads.py b/tools/build_spu_workloads.py
 index b2518c4e..772ed0c9 100644
 --- a/tools/build_spu_workloads.py

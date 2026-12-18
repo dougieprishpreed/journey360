@@ -129,6 +129,30 @@ interpreter, SPU work whose results nothing reads, and lifted code size.
   guest memory and their images, visible), the SPU job threads' stacks (1 MB each, measured 366 KB deep), the vertex
   rings (8 MB a slot, three slots), glslang and SPIRV-Tools out of the image (6 MB of code; the console still
   compiles shaders its pack lacks).
+- **Fourth console boot** (9A66F3C6): black after the last logo, the guide still answering; quitting from the guide
+  froze the console. The loading screen is black: the game flipped black frames (3 draws each) to flip 661 at 40 s
+  as it loaded the title (free memory 133 MB at 29 s -> 42 MB at 42 s), then at 42 s an SPU program printed (an
+  event on queue 1, source 0xFFFFFFFF53505501, LS 0x1F0B0) and the game's own `spu_printf_handler` thread faulted:
+  `[fault] code C0000005 at 84F53FB8 (guest 00333FB8) ... read of 00000001`, strchr called from guest 0x2A8E08. The
+  handler splits the text at newlines and loops while `p + 1 - buf < len` as signed 32-bit numbers; with no newline
+  left p is NULL, and 1 - buf ends the loop only where stacks lie above 0x80000000 (the PS3's and the test host's
+  0xD0000000; the console's are at 0x1D800000). The fault handler's XamLoaderTerminateTitle then left the title
+  half-ended (black, the guide working; quitting froze it). The third boot's hard freeze was almost certainly the
+  same: the watch stopped at 45.4 s (flip 659), the same point, and its log lost the `[fault]` lines with its tail.
+  GPU memory was fine this time: 23 blocks of 256 KB+ (`[mem] gpu block`), each made in 2 ms or less, 46 MB live,
+  none refused.
+  - rehost.c `rh_layout_patches` (always applied, `J360_LAYOUT_PATCHES=0` for none): 0x2A8E40 `cmpwi r21,0` ->
+    `cmpwi r20,0`, so the loop ends on NULL as on a PS3, whatever the stack's address.
+  - the test host now puts guest stacks where the console does (vm.h: VM_STACK_BASE 0x1D800000, 32 MB, 4 MB of it
+    for callbacks; sys_memory.c: user memory ends there), so code like this fails on the test host first. Run 137
+    (`J360_LAYOUT_PATCHES=0`) stopped right after `SPU Thread(0x0)` as the console did; run 138 (patched) went on
+    past it (69 prints, no fault) through the title to flip 691 at 300 s. Still different on the console: RSX local memory at 0x20000000
+    (0xC0000000 on the PS3 and the test host), reached through cellGcm's localAddress.
+  - open: why XamLoaderTerminateTitle from the fault handler didn't reach the dashboard here (HARDWARE.md's probe did
+    in 2 s with the GPU and display open; xsdk's own _exit closes present, display and GPU first).
+- Staged: E:\Apps\journey360\default.xex, SHA-256 39BE473B..., 32,489,472 bytes; the .prxb files and rehost.bin
+  are unchanged (no need to run 360convert again). After the next boot: default.log, f360_tail.txt and
+  f360_watch.txt. The title loads behind a black screen for about 20 s after the logos (flips go on).
 - For the console: frame rate in the intro and walking, `[jobprof]` every 10 s and `[spu-interp]` every 60 s (it
   should stay near zero). Test-host shares of job time at the title: image 38 SandTextureBlit ~24%, image 5 cloth
   ~11%, image 8 ~9%, image 30 ~7%: the candidates for native rewrites once the console's own times are in.

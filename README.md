@@ -73,6 +73,9 @@ of the sound streams) are stored shortened, and the port finds them under those 
   still short of graphics memory: this candidate frees about 15 MB more in the renderer, refuses graphics memory
   before the console runs out, and keeps the log's last lines in `f360_tail.txt` even when the console has to be
   switched off.
+  The fourth stopped on the black loading screen after the logos: a debug print from the game's SPU code made the
+  game's own print routine crash, because the console places thread stacks at different addresses than a PS3. That
+  routine is fixed in this candidate, and the third boot's freeze was very likely the same crash.
 - Next: console test results, then whatever they show.
 
 ## Credits
