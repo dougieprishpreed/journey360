@@ -4,6 +4,41 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
+## PAUSED (2026-12-18)
+
+The user paused the project after the seventh console boot. Everything is committed and pushed (2b79ae3 and this note).
+Its logs are kept in work/console/boot7 (default.log, default.prev.log, f360_tail.txt, f360_watch.txt).
+
+- **Seventh boot** (D5681224): crashed to the dashboard after the logos. Out of memory again, during the title's load.
+  - Guest commits at 0x15BA0000 failed with 0xC0000017, then a write there faulted: `[fault] code C0000005 at
+    84D9EC88 (guest 000EEC88) ... write to 1665ADE0`.
+  - Free memory fell 67 -> 9 -> 0 MB as guest commits rose from 271 to 306 MB (user heap 107 -> 132, rsx 129 -> 138).
+  - GPU images were refused from flip 662 with only 32.7 MB in use.
+  - The release self-test passed on the console (decommit 4.8 us, read fault 16 us, zero page, write fault). Write
+    tracking ran by inaccessible pages.
+  - No texture was given back before the crash: no `given back` line at all. The likely cause is eng_wt_release (and
+    eng_wt_track) skipping pages the kernel wrote in the last 64 frames: the title's textures had just been read from
+    disc, and memory ran out during that load.
+- **On restart:**
+  - Give pages back once that wait has passed, or don't wait for pages that only a file read wrote.
+  - Find what grows the user heap by 25 MB during the title's load.
+  - Recheck the GPU refusals at flip 662.
+- **Deleted to save space** (all regenerable):
+  - In work/: test-host runs, captures, extracted and converted game data (pkg, pkg_fit, stage_fit, convert_test*,
+    root_fit), replay frames and comparisons, XEX copies, the disassembly, and the 360convert release build.
+  - In /opt/journey360-xsdk: the replay captures and frames, build-xsdk, build-linux64, src (re-synced by
+    build_console.sh), prm (promote_jobs.sh scratch) and eboot.dis.
+- **Kept:**
+  - game/ (the .pkg, the .rap and the avatar DLC).
+  - The lifted SPU code: work/spu_elf, and work/spu_jobs with its promotion.
+  - work/elf (EBOOT.elf), the console shader pack (work/shaders/console and spv_shaders), small scripts and logs.
+  - /opt/journey360-xsdk/deps (patched xsdk, vulkan4xenon, glslang-xenon) and the glslang/spvtools builds.
+- **To restart:**
+  - Run 360convert on the .pkg for disc data and rehost.bin.
+  - Rebuild with tools/xsdk/build_console.sh xsdk, and linux64 for the test host.
+  - Rebuild the replay tool with build_replay_vk.sh.
+  - A new capture (run_rehost.sh with RSX_REPLAY_CAPTURE, to flip ~1000) comes before make_console_shaders.sh.
+
 ## Round 8 (2026-12-17): SPU work for the console
 
 The test host can't time the 360, so this round went after the costs it can count: SPU code that still ran in the
