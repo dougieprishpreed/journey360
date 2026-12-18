@@ -66,6 +66,10 @@ if(F360_PLATFORM STREQUAL "xsdk")
     target_compile_options(f360_rt PUBLIC
         "$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/compat/f360_xsdk.h>")
     target_compile_definitions(f360_rt PUBLIC F360_XSDK=1)
+    # journey360 (2026-12-17): no unwind tables for C. The image is committed memory, and its .eh_frame was 2.3 MB of
+    # tables for C code that never unwinds (the lifted SPU code most of it); the second console boot ran out of memory
+    # at the title. C++ keeps its tables.
+    target_compile_options(f360_rt PUBLIC "$<$<COMPILE_LANGUAGE:C>:-fno-asynchronous-unwind-tables;-fno-unwind-tables>")
 endif()
 target_include_directories(f360_rt PUBLIC
     "${PS3RECOMP_DIR}/include"
@@ -236,6 +240,9 @@ if(F360_PLATFORM STREQUAL "linux64")
     target_link_libraries(f360 PRIVATE f360_rt pthread m)
 else()
     target_link_libraries(f360 PRIVATE f360_rt)
+    # journey360 (2026-12-17): newlib's big blocks through platform/rehost_xsdk.c's logger (the second console boot ran
+    # out of memory at the title with 25 MB of them, whose owners its log didn't say)
+    target_link_options(f360 PRIVATE -Wl,--wrap=__xsdk_heap_map)
     set_source_files_properties(rehost/rehost_xsdk.S PROPERTIES COMPILE_OPTIONS "-Wa,-mregnames")
     xsdk_add_xex(f360)
     # journey360: the console build's file is default.xex, the name it has beside the data. xsdk_add_xex names it after

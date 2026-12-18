@@ -403,6 +403,37 @@ int rh_commit(uint32_t addr, uint32_t size)
     return 0;
 }
 
+/* journey360 (2026-12-17): newlib's big blocks (its mmap path, xsdk sbrk.c __xsdk_heap_map; -Wl,--wrap in
+ * console/CMakeLists.txt), each of 256 KB or more logged with three return addresses (host; look them up in the
+ * image's symbols), the first 64 and every one of 4 MB or more. The second console boot ran out of memory at the
+ * title with 25 MB of these. */
+void* __real___xsdk_heap_map(size_t size_bytes);
+void* __wrap___xsdk_heap_map(size_t size_bytes)
+{
+    void* p = __real___xsdk_heap_map(size_bytes);
+    static volatile uint32_t n, total_kb;
+    if (size_bytes >= (256u << 10)) {
+        const uint32_t kb = __atomic_add_fetch(&total_kb, (uint32_t)(size_bytes >> 10), __ATOMIC_RELAXED);
+        const uint32_t i = __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED);
+        if (i < 64 || size_bytes >= (4u << 20)) {
+            /* xsdk's 32-bit frames: the back chain a word at 0, the caller's LR 4 bytes into the frame above
+             * (rh_fault_handler's walk); bounded the same way. The first three are newlib's malloc. */
+            uint32_t lr[7] = { 0 };
+            uint32_t frame = (uint32_t)(uintptr_t)__builtin_frame_address(0);
+            for (unsigned k = 0; k < 7; k++) {
+                const uint32_t next = *(volatile const uint32_t*)(uintptr_t)frame;
+                if (next <= frame || next - frame > 0x40000u) break;
+                lr[k] = *(volatile const uint32_t*)(uintptr_t)(next + 4);
+                frame = next;
+            }
+            xsdk_log_write("[mem] big block %u: %u KB at %p (%u KB so far), from %08X %08X %08X %08X %08X %08X %08X",
+                           (unsigned)i, (unsigned)(size_bytes >> 10), p, (unsigned)kb, (unsigned)lr[0], (unsigned)lr[1],
+                           (unsigned)lr[2], (unsigned)lr[3], (unsigned)lr[4], (unsigned)lr[5], (unsigned)lr[6]);
+        }
+    }
+    return p;
+}
+
 void* rh_code_pool(size_t bytes, size_t* got)
 {
     void* pool;

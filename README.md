@@ -67,6 +67,9 @@ of the sound streams) are stored shortened, and the port finds them under those 
   modules); nearly all of it now runs as compiled code. The SPU anti-aliasing and edge-sharpening work, whose output
   the 360's renderer no longer reads, is skipped, and the SPU job code is 11% smaller. The frame is drawn without
   that anti-aliasing and sharpening for now.
+- On the console: the first boot stopped at once (the space for the game's code was too small, fixed). The
+  second reached the title and ran out of memory there; this candidate needs about 50 MB less (no threads for the
+  skipped SPU work, smaller draw buffers and thread stacks, a smaller executable).
 - Next: console test results, then whatever they show.
 
 ## Credits

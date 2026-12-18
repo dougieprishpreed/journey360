@@ -77,25 +77,36 @@ static uint32_t ori(int r, uint32_t v) { return 0x60000000u | (uint32_t)r << 21 
  * worker still waits for the GPU's copy and writes the label the GPU waits on, so the two keep their order.
  * J360_MLAA=1 / J360_EDGE_POST=1 keep the work. */
 typedef struct { uint32_t va, old, neu; } rh_word_patch;
-static void rh_apply_group(const char* what, const char* keep_env, const rh_word_patch* w, unsigned n)
+static int rh_apply_group(const char* what, const char* keep_env, const rh_word_patch* w, unsigned n)
 {
     const char* gc = getenv("J360_GPU_COPIES");
     const char* keep = getenv(keep_env);
     if ((gc && *gc == '0') || (keep && *keep == '1')) {
         fprintf(stderr, "[rehost] %s runs on its SPU tasks (%s)\n", what, (gc && *gc == '0') ? "J360_GPU_COPIES=0" : keep_env);
-        return;
+        return 0;
     }
     for (unsigned i = 0; i < n; i++) {
         uint8_t* h = (uint8_t*)(uintptr_t)rh_host_code(w[i].va);
         if (!h || be32(h) != w[i].old) {
             fprintf(stderr, "[rehost] game patch (%s) at 0x%08X: found 0x%08X, not 0x%08X -- none applied\n", what,
                     w[i].va, h ? be32(h) : 0u, w[i].old);
-            return;
+            return 0;
         }
     }
     for (unsigned i = 0; i < n; i++) put32((uint8_t*)(uintptr_t)rh_host_code(w[i].va), w[i].neu);
     fprintf(stderr, "[rehost] %s: SPU work skipped (%u words; the scene copy stays on the GPU; %s=1 keeps it)\n", what, n,
             keep_env);
+    return 1;
+}
+
+/* journey360 (2026-12-17): the tasks of skipped work get no thread. The game still creates them (Edge Post's six from
+ * the ELF at 0x5ED100, Edge MLAA's five from 0x5F0F00), and each SPURS task became a host thread waiting for a signal
+ * no one sends now: on the console 2 MB of committed stack each, 22 MB in all, the last of the memory the second
+ * console boot had (free 1 MB at the title). cellSpurs.c CreateTask asks here before it starts a task's thread. */
+static uint32_t s_parked_elf[2];
+int ps3_task_parked(uint32_t ea_elf)
+{
+    return ea_elf && (ea_elf == s_parked_elf[0] || ea_elf == s_parked_elf[1]);
 }
 static void rh_game_patches(void)
 {
@@ -107,8 +118,8 @@ static void rh_game_patches(void)
     static const rh_word_patch k_post[] = {
         { 0x0007BC50u, 0x3F600000u, 0x48000040u },   /* lis r27,0 (the kicks and the wait) -> b 0x7BC90 (the label) */
     };
-    rh_apply_group("Edge MLAA", "J360_MLAA", k_mlaa, sizeof k_mlaa / sizeof k_mlaa[0]);
-    rh_apply_group("Edge Post", "J360_EDGE_POST", k_post, sizeof k_post / sizeof k_post[0]);
+    if (rh_apply_group("Edge MLAA", "J360_MLAA", k_mlaa, sizeof k_mlaa / sizeof k_mlaa[0])) s_parked_elf[0] = 0x005F0F00u;
+    if (rh_apply_group("Edge Post", "J360_EDGE_POST", k_post, sizeof k_post / sizeof k_post[0])) s_parked_elf[1] = 0x005ED100u;
 }
 
 static void rh_patch_stub(uint32_t stub, uint32_t nid)
@@ -547,8 +558,8 @@ int rh_load(const char* elf_path, const char* patch_path, rh_image* img)
     const size_t want = code_round + mods_bytes + sc_bytes + r13_bytes + RH_PLATFORM_EXTRA;
 #if !defined(F360_XSDK)
     {   /* journey360 (round 8): this host maps its pool to fit; the console's is a fixed .jit section (rehost_xsdk.S
-         * .skip 0xC00000). The first console boot stopped there: forever360's 8 MB, 0x882000 needed. */
-        enum { CONSOLE_JIT_POOL = 0xC00000 };
+         * .skip 0x900000). The first console boot stopped there: forever360's 8 MB, 0x882000 needed. */
+        enum { CONSOLE_JIT_POOL = 0x900000 };
         fprintf(stderr, "[rehost] code pool: 0x%zX bytes needed, the console's .jit pool holds 0x%X%s\n", want + 0x10000u,
                 (unsigned)CONSOLE_JIT_POOL, want + 0x10000u > CONSOLE_JIT_POOL ? ": TOO SMALL, enlarge it in rehost_xsdk.S" : "");
     }

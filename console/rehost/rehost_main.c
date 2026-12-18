@@ -474,6 +474,21 @@ static void time_report(void)
         xsdk_log_write("[mem] heap: %u KB in use, %u KB held from the system (most so far %u KB), %u big blocks %u KB",
                        (unsigned)(mi.uordblks >> 10), (unsigned)(mi.arena >> 10), (unsigned)(held_max >> 10),
                        (unsigned)mi.hblks, (unsigned)(mi.hblkhd >> 10)); }
+    /* journey360 (2026-12-17): the title's pages by kind (MmQueryStatistics, 4 KB pages, in MB). The second console boot
+     * ran out at the title with free 1 MB; this says whose: the image, thread stacks (committed whole), virtual memory
+     * (guest pages, newlib's heap and its big blocks), physical memory (vulkan4xenon's images and buffers), the file
+     * cache. */
+    {   MM_QUERY_STATISTICS_RESULT mm = { .size = sizeof mm };
+        if (NT_SUCCESS(MmQueryStatistics(&mm))) {
+            const MM_QUERY_STATISTICS_SECTION* t = &mm.title;
+            xsdk_log_write("[mem] title MB: free %u, image %u, stacks %u, virtual %u, physical %u, heap %u, pool %u, "
+                           "page tables %u, file cache %u (all %u of %u)", t->available_pages / 256u, t->image_pages / 256u,
+                           t->stack_pages / 256u, t->virtual_pages / 256u, t->physical_pages / 256u, t->heap_pages / 256u,
+                           t->pool_pages / 256u, t->page_table_pages / 256u, t->cache_pages / 256u,
+                           (t->available_pages + t->image_pages + t->stack_pages + t->virtual_pages + t->physical_pages +
+                            t->heap_pages + t->pool_pages + t->page_table_pages + t->cache_pages) / 256u,
+                           mm.total_physical_pages / 256u);
+        } }
 #endif
 }
 
@@ -637,6 +652,51 @@ static void report_memory_use(void)
     }
 }
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include "vm.h"
+/* journey360 (2026-12-17): the guest memory the game has touched, by region, as the console would commit it. The second
+ * console boot ran out of memory at the title (free 1 MB at 40 s, a 260 KB malloc refused, the game faulting on it):
+ * the console commits a guest page where it is first touched (64 KB at a time in its large-page ranges) and a file
+ * read's whole destination, so these pages are what the game costs there. RH_RESIDENCY=0: off. */
+static void rh_residency_report(unsigned secs)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RH_RESIDENCY"); on = !(e && e[0] == '0'); }
+    if (!on) return;
+    extern uint8_t* vm_base;
+    static const struct { const char* name; uint32_t lo, hi; } k[] = {
+        { "eboot+prx", 0x00070000u, 0x01000000u }, { "hle", 0x04000000u, 0x08000000u },
+        { "spu", VM_SPU_BASE, VM_SPU_BASE + 0x00200000u }, { "segments", 0x0D000000u, 0x0E000000u },
+        { "user", 0x10000000u, 0x1D800000u }, { "stacks", VM_STACK_BASE, VM_STACK_BASE + 0x02000000u },
+        { "rsx-local", VM_RSX_LOCAL_BASE, VM_RSX_LOCAL_BASE + 0x0F900000u },   /* the console's 249 MB */
+    };
+    unsigned char vec[16];
+    char line[768]; size_t n = 0; unsigned tot4 = 0, tot64 = 0, z_tot = 0;
+    for (unsigned r = 0; r < sizeof k / sizeof k[0]; r++) {
+        unsigned p4 = 0, c64 = 0, z64 = 0;
+        for (uint32_t c = k[r].lo; c < k[r].hi; c += 0x10000u) {   /* a 64 KB chunk at a time: parts may be unmapped */
+            if (mincore(vm_base + c, 0x10000u, vec) != 0) continue;
+            unsigned any = 0;
+            for (unsigned i = 0; i < 16; i++) { p4 += vec[i] & 1u; any |= vec[i] & 1u; }
+            c64 += any;
+            if (any) {   /* resident and all zero: a chunk the console could give back and take again on first touch */
+                const uint64_t* w = (const uint64_t*)(vm_base + c);
+                uint64_t o = 0;
+                for (unsigned i = 0; i < 0x10000u / 8u && !o; i++) o |= w[i];
+                z64 += !o;
+            }
+        }
+        z_tot += z64;
+        tot4 += p4 >> 8; tot64 += c64 >> 4;
+        n += (size_t)snprintf(line + n, sizeof line - n, " %s %u/%u (%u zero)", k[r].name, p4 >> 8, c64 >> 4, z64 >> 4);
+        if (n >= sizeof line) n = sizeof line - 1;
+    }
+    fprintf(stderr, "[resident] %u s, MB in 4 KB pages / in 64 KB chunks:%s; all %u/%u (%u zero)\n", secs, line, tot4, tot64,
+            z_tot >> 4);
+}
+#endif
+
 static void* watchdog(void* arg)
 {
     const unsigned secs = (unsigned)(uintptr_t)arg;
@@ -644,6 +704,9 @@ static void* watchdog(void* arg)
         sleep(1);
         if ((s + 1) % 10 == 0) {
             fprintf(stderr, "[rehost] %u s, %u flips\n", s + 1, s_flips);
+#if defined(__linux__)
+            rh_residency_report(s + 1);
+#endif
 #if defined(__GLIBC__)
             /* journey360 (round 8): the test host's heap, against the console's 48 MB (xsdk_heap_reserve_limit). The first
              * console boot stopped at a pool sized for forever360's game; this host's 64-bit pointers make its figure a little

@@ -122,6 +122,10 @@ static const char* const k_f360_env_defaults[][2] = {
      * targets. hw11 drew each draw as its own pass, submission and wait (~4 ms each): the tutorial ran at 0.3 frames
      * a second and the movies at about 15. */
     { "VK_DRAW_BATCH", "1" },
+    /* journey360 (2026-12-17): the batch rings, vertices,indices,uniforms,staging in MB a slot (three slots): 4,1,1,2
+     * (24 MB) from forever360's 6,1,1,3 (33 MB). The second console boot ran out of memory at the title (free 1 MB);
+     * a fuller ring ends a batch early, nothing worse (rsx_vulkan_backend.c). */
+    { "F360_VK_RINGS", "4,1,1,2" },
 #endif
     /* journey360 (round 6): rsx_draw_engine.c rsx_draw_engine_gpu_copy. From the title on Journey copies its scene and
      * its depth into main memory every frame (Edge MLAA's input, the glow passes' depth); each copy read back to

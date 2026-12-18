@@ -65,6 +65,39 @@ interpreter, SPU work whose results nothing reads, and lifted code size.
 - Also: `J360_DMA_CENSUS=<s>` (test host: DMA bytes by job image and direction), test-host threads named by role
   (thread_name.h, prctl), and the console's code is 33.8 MB (from 30.6): past the 32 MB a relative branch reaches,
   so the linker stubs the few calls between the first and last ~180 KB.
+- **Second console boot** (the 12 MB pool): a pink flash, the logos, then black at the title (flip 649) with the
+  guide slow. Out of memory: default.log's free memory went 329 MB (1 s) -> 287 (2 s, the renderer's rings) -> 222
+  (4 s) -> 100 (30 s) -> 1 MB (39 s), then `malloc: NtAllocateVirtualMemory(260 KB) failed: 0xC0000017`, failed sbrk
+  calls and a game store through a failed allocation (guest 0x319848). Journey loads all its data at boot: on the
+  test host, with commits counted as the console makes them (vm.h's lazy branch, the 64 KB chunks the fault handler
+  commits), the guest holds 234 MB at flip 546 and 283-285 MB from the title (flips 627-649) through START and the
+  intro to flip 1104 (runs 134 and 135; 9-16 MB of it all-zero chunks, too little to reclaim). Cut for the console:
+  - the 11 Edge MLAA and Edge Post SPURS tasks the game creates though their work is skipped: each was a thread with
+    2 MB of committed stack, 22 MB, made at 37 s. rehost.c's `ps3_task_parked` names their ELFs (0x5F0F00, 0x5ED100)
+    when their skip applies; cellSpurs.c CreateTask then makes no thread (`... is parked (its work is skipped): no
+    thread`). With them parked the test host still passes the title (run 135, to flip 670); run 129, their work
+    skipped and their threads idle, went on through START and the intro.
+  - the draw batch rings: `F360_VK_RINGS=4,1,1,2` (f360_defaults.h), 8 MB a slot, 24 MB for three (33 before). A
+    fuller ring ends a batch early, nothing worse.
+  - the image, 11 MB (it ends at 0x85520000 now, from 0x86020000): the .jit pool 9 MB (the need is 0x882000); no
+    unwind tables for C (CMakeLists.txt; .eh_frame 2.3 -> 0.9 MB); the draw engine's and the backend's pipeline tables
+    1024 slots on the console (s_epipe 3.75 -> 0.47 MB; Journey's intro makes 32 pipelines, a full table logs
+    `pipeline table full`); the SPU reservation bitmap covers 0x00000000-0x30000000 (4 -> 0.75 MB, spu_coherency.c,
+    spu_coh_bitmap.h).
+  - stacks: the SPU job threads, the JOBLIST workers and the chain walkers 1 MB each on the console (2 before); the
+    test host measures them 334-366 KB deep (run 135: nine threads; spu_workload.c's slots, now 24).
+  About 50 MB in all, against the 1 MB the second boot had left at the title and the ~10 MB more the guest takes
+  from there to its plateau.
+  New console lines every 10 s: `[mem] title MB: free, image, stacks, virtual, physical, heap, pool, page tables, file
+  cache` (MmQueryStatistics), and `[mem] big block i: KB at p (KB so far), from LR...` for each newlib block of
+  256 KB+ (the first 64, then each 4 MB+; console/platform/rehost_xsdk.c wraps __xsdk_heap_map). The second boot's
+  heap held 8.6 MB plus 24.7 MB in 20 big blocks the test host doesn't have (it has no renderer): vulkan4xenon's
+  cached device memory is memalign'd, so its buffers come from there. Test host: `[resident]` every 10 s (MB in
+  4 KB pages / in 64 KB chunks, all-zero chunks; RH_RESIDENCY=0 off) and `[mem] heap` (mallinfo2).
+- Staged: E:\Apps\journey360\default.xex, SHA-256 2CB17776..., 32,481,280 bytes; the .prxb files and rehost.bin
+  are unchanged (no need to run 360convert again). If memory runs short again, the `[mem]` lines say whose it is.
+  Still to try then: the backend's 6 MB draw queue (rsx_be_thread.c Q_BYTES), textures one more mip level smaller
+  (pssg_fit at 512 would save 8 MB more; a second level off the 1024+ ones ~21 MB, at a visible cost).
 - For the console: frame rate in the intro and walking, `[jobprof]` every 10 s and `[spu-interp]` every 60 s (it
   should stay near zero). Test-host shares of job time at the title: image 38 SandTextureBlit ~24%, image 5 cloth
   ~11%, image 8 ~9%, image 30 ~7%: the candidates for native rewrites once the console's own times are in.

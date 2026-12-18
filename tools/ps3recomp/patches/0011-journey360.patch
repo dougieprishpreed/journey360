@@ -67,10 +67,25 @@ index 6903c4cd..4e9543e9 100644
      assert(data_digital2(0) & CROSS_BIT);
      a->buttons = 0;
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index 846f0a71..d755fc72 100644
+index 846f0a71..d8df8c1c 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -2648,6 +2648,7 @@ static struct {
+@@ -1321,6 +1321,14 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
+                  * as the guest EA (the SPU job's DMA uses guest EAs / r3). */
+                 const uint8_t* host_elf = GUEST_PTR(elf, const uint8_t*);
+                 size_t sz = spu_elf_image_size(host_elf, 2u * 1024 * 1024);
++                /* journey360: a title may park a task whose work it skips (console/rehost/rehost.c ps3_task_parked):
++                 * no thread for it (the console commits each thread's whole stack). */
++                extern int ps3_task_parked(uint32_t ea_elf) __attribute__((weak));
++                if (sz && ps3_task_parked && ps3_task_parked(elf_ea)) {
++                    fprintf(stderr, "[cellSpurs] CreateTask(id=%u): the task ELF at 0x%08X is parked (its work is skipped): "
++                            "no thread\n", (unsigned)s_tasks[i].id, elf_ea);
++                    sz = 0;
++                }
+                 if (sz)
+                     /* Async: SPURS tasks are persistent workers — running them
+                      * inline would block this PPU thread forever (deadlock). */
+@@ -2648,6 +2656,7 @@ static struct {
      u16 max_grab;
      int run_count;
      volatile long running;   /* 1 while a host thread walks this chain */
@@ -78,7 +93,7 @@ index 846f0a71..d755fc72 100644
  } s_jobchains[MAX_JOBCHAINS];
  /* forever360: 1 when a run was asked for while the chain was being walked (jc_start, jc_thread). */
  static volatile long s_jc_pending[MAX_JOBCHAINS];
-@@ -2817,7 +2818,7 @@ enum {                              /* CellSpursJobHeader (48 B) */
+@@ -2817,7 +2826,7 @@ enum {                              /* CellSpursJobHeader (48 B) */
   * inside cellSpursRunJobChain (its walk) and its render thread idle. Each runner (the walker's SPU number 0, the
   * workers 1-5) keeps the job it runs and since when; each walking thread its chain, command and since when; the
   * timed waits below and cellSpurs_watch (the heartbeat's) print them once a stall passes 3 s. */
@@ -87,7 +102,7 @@ index 846f0a71..d755fc72 100644
  static volatile struct { u32 ea, bin; unsigned long long t0; } s_jcw_run[JC_WATCH_RUNNERS];
  static volatile struct { unsigned long tid; u32 jc, pc, op, ext; unsigned long long t0, cmd_t0; } s_jcw_walk[JC_WATCH_WALKS];
  static void jc_run_one_job_body(u32 job_ea, int idx, u32 size_desc);
-@@ -3106,10 +3107,22 @@ static void jc_watch_state(const char* why)
+@@ -3106,10 +3115,22 @@ static void jc_watch_state(const char* why)
              "%u finished, base 0x%08X%s\n", why, s_jcp.a_out, s_jcp.a_head, s_jcp.a_tail, s_jcp.next, s_jcp.count,
              s_jcp.finished, s_jcp.base, s_jcp_busy ? " (open)" : "");
      for (int i = 0; i < JC_WATCH_WALKS; i++)
@@ -113,7 +128,7 @@ index 846f0a71..d755fc72 100644
      for (int i = 0; i < JC_WATCH_RUNNERS; i++)
          if (s_jcw_run[i].t0)
              fprintf(stderr, "[cellSpurs] watch: runner %d: job 0x%08X (binary 0x%08X) for %llu ms\n", i,
-@@ -3156,6 +3169,22 @@ static void jc_async_wait(void)
+@@ -3156,6 +3177,22 @@ static void jc_async_wait(void)
  }
  
  /* hw26: the heartbeat's check (console and test host): a walk 3 s on one command, told once a stall. */
@@ -136,7 +151,7 @@ index 846f0a71..d755fc72 100644
  void cellSpurs_watch(void)
  {
      extern unsigned long long ps3_ms_now(void);
-@@ -3163,7 +3192,8 @@ void cellSpurs_watch(void)
+@@ -3163,7 +3200,8 @@ void cellSpurs_watch(void)
      const unsigned long long now = ps3_ms_now();
      for (int i = 0; i < JC_WATCH_WALKS; i++) {
          const unsigned long long t0 = s_jcw_walk[i].t0, c0 = s_jcw_walk[i].cmd_t0;
@@ -146,7 +161,21 @@ index 846f0a71..d755fc72 100644
              told_t0[i] = c0;
              static int said;
              if (said++ < 16) jc_watch_state("a walk 3 s on one command");
-@@ -3260,6 +3290,19 @@ static struct {
+@@ -3178,9 +3216,11 @@ static int jc_pool_workers(void)
+     int n = e ? atoi(e) : 0;
+     if (n < 0) n = 0;
+     if (n > JC_POOL_MAX) n = JC_POOL_MAX;
+-    /* Stacks: 2 MB on the console, where a stack is committed whole; 16 MB elsewhere, where it is address space. */
++    /* Stacks: 1 MB on the console, where a stack is committed whole (journey360: 2 MB until the second console boot ran
++     * out of memory; the test host measures these threads 334-336 KB deep, spu_stack_track_self); 16 MB elsewhere,
++     * where it is address space. */
+ #if defined(F360_XSDK)
+-    const unsigned stack = 2u << 20;
++    const unsigned stack = 1u << 20;
+ #else
+     const unsigned stack = 16u << 20;
+ #endif
+@@ -3260,6 +3300,19 @@ static struct {
      int active;
  } s_jobguards[MAX_JOBGUARDS];
  
@@ -166,7 +195,7 @@ index 846f0a71..d755fc72 100644
  static int jg_find(u32 ea)
  {
      for (int i = 0; i < MAX_JOBGUARDS; i++)
-@@ -3316,11 +3359,14 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
+@@ -3316,11 +3369,14 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
       * OBSERVED zero, which threw away any notify that arrived while the job
       * was still running -- the title notified 6 times and the chain completed
       * 2 laps, so the thread waiting on the other 4 completions never woke. */
@@ -181,7 +210,7 @@ index 846f0a71..d755fc72 100644
      { static int _n = 0;
        if (PS3_LOG_FIRST(_n, 8))
            printf("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
-@@ -3334,8 +3380,10 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
+@@ -3334,8 +3390,10 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
      u32 ea = (u32)guard_ea;
      int i = jg_find(ea);
      if (i < 0) return CELL_SPURS_TASK_ERROR_INVAL;
@@ -192,7 +221,7 @@ index 846f0a71..d755fc72 100644
      return CELL_OK;
  }
  
-@@ -3343,11 +3391,37 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
+@@ -3343,11 +3401,37 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
   * chain then gives up this pass rather than spinning the walker thread
   * forever). An unknown guard opens immediately -- a chain guarded by something
   * we never saw initialised must not deadlock the walker. */
@@ -231,7 +260,7 @@ index 846f0a71..d755fc72 100644
          if (s_jobguards[i].pending >= s_jobguards[i].reset) {
              /* Consume exactly one release worth of credits, so notifies that
               * arrived during the previous lap still count. */
-@@ -3355,8 +3429,10 @@ static int jg_wait(u32 ea)
+@@ -3355,8 +3439,10 @@ static int jg_wait(u32 ea)
              if (!s_jobguards[i].auto_reset) s_jobguards[i].reset = 0;
              s_jobguards[i].count = s_jobguards[i].reset;
              vm_write32(ea, s_jobguards[i].count);
@@ -242,7 +271,7 @@ index 846f0a71..d755fc72 100644
  #ifdef _WIN32
          Sleep(1);
  #else
-@@ -3654,7 +3730,7 @@ static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t*
+@@ -3654,7 +3740,7 @@ static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t*
          }
          if (op == 7 && ext == (7 | (1 << 3))) {           /* GUARD */
              u32 g_ea = (u32)(cmd & ~127ull);
@@ -251,7 +280,7 @@ index 846f0a71..d755fc72 100644
              pc += 8; continue;
          }
          /* forever360: JOBLIST (6). The command is the EA of a CellSpursJobList (SDK cell/spurs/job_chain.h: u32
-@@ -3701,6 +3777,7 @@ static DWORD WINAPI jc_thread(LPVOID p)
+@@ -3701,6 +3787,7 @@ static DWORD WINAPI jc_thread(LPVOID p)
  {
      int slot = (int)(intptr_t)p;
      ps3_thread_name("spurs jc %d", slot);
@@ -259,7 +288,7 @@ index 846f0a71..d755fc72 100644
      /* TIMING PROBE (SPURS_JC_DELAY=ms): the real jm2 chain walker is async and
       * picks up jobs as the PPU appends them + fills their descriptors. Our walk
       * is one-shot; if it reads descriptors before the PPU populates the I/O
-@@ -3850,7 +3927,9 @@ static int jc_holds_sync_job(u32 entry_ea)
+@@ -3850,7 +3937,9 @@ static int jc_holds_sync_job(u32 entry_ea)
          if (op == 7) {
              const u32 ext = (u32)(cmd & 127);
              if (ext == JC_END_EXT) { r = 0; break; }
@@ -270,7 +299,7 @@ index 846f0a71..d755fc72 100644
              break;                                        /* RET, ABORT, other */
          }
          if (op == 4) break;                               /* CALL */
-@@ -3885,6 +3964,7 @@ static DWORD WINAPI jc_walker(LPVOID p)
+@@ -3885,6 +3974,7 @@ static DWORD WINAPI jc_walker(LPVOID p)
      unsigned at_hw = f360_thread_place_hw(10u);   /* F360_HW_CHAIN, first */
  #endif
      ps3_thread_name("spurs jc walker %d", i);
@@ -278,7 +307,16 @@ index 846f0a71..d755fc72 100644
      { extern void spu_stack_track_self(void); spu_stack_track_self(); }
      for (;;) {
  #if defined(F360_XSDK)
-@@ -3990,6 +4070,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
+@@ -3964,7 +4054,7 @@ static int jc_async_kick(int i)
+     }
+     if (!__atomic_load_n(&s_jcw[i].started, __ATOMIC_ACQUIRE)) {
+ #if defined(F360_XSDK)
+-        const unsigned stack = 2u << 20;   /* committed whole on the console (jc_pool_workers) */
++        const unsigned stack = 1u << 20;   /* committed whole on the console (jc_pool_workers) */
+ #else
+         const unsigned stack = 16u << 20;
+ #endif
+@@ -3990,6 +4080,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
      for (int i = 0; i < MAX_JOBCHAINS; i++) {
          if (s_jobchains[i].jc_ea != (u32)jc_ea) continue;
          s_jobchains[i].run_count++;
@@ -286,7 +324,7 @@ index 846f0a71..d755fc72 100644
          if (s_jobchains[i].run_count <= 3) {
              printf("[cellSpurs] %s(jc=0x%08X) run#%d entry=0x%08X\n",
                     who, (u32)jc_ea, s_jobchains[i].run_count, s_jobchains[i].entry_ea);
-@@ -4043,6 +4124,10 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
+@@ -4043,6 +4134,10 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
      for (int i = 0; i < MAX_JOBCHAINS; i++) {
          if (s_jobchains[i].jc_ea == (u32)jc_ea) {
              s_jobchains[i].running = 0;   /* stop the walker; Join can now succeed */
@@ -578,10 +616,22 @@ index 5944a4a7..e0ffb0d6 100644
  {
      const u32 cap = s_vs_src_bytes < sizeof s_vs_tmp ? A16(s_vs_src_bytes) : (u32)sizeof s_vs_tmp;
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index d2c8e021..f858761c 100644
+index d2c8e021..4d477a71 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
-@@ -1908,16 +1908,25 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
+@@ -47,7 +47,11 @@ extern u32 ppu_vm_size;
+ #define ENG_MAX_ZDEPTHS    64
+ #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
+ #define ENG_MAX_VTEXTURES  64
++#if defined(F360_XSDK)
++#define ENG_MAX_PIPELINES  1024   /* journey360: as rsx_vulkan_backend.c's VK_ENG_MAX_PIPE on the console */
++#else
+ #define ENG_MAX_PIPELINES  8192
++#endif
+ #define ENG_PIPELINE_INDEX 16384u        /* open-addressed key index, 2x the table */
+ #define ENG_VP_MEMO        8
+ #define ENG_MAX_BATCHES    256
+@@ -1908,16 +1912,25 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
      }
  }
  
@@ -608,7 +658,7 @@ index d2c8e021..f858761c 100644
          return;
      }
      const eng_surface* s = &g.surfaces[slot];
-@@ -2946,6 +2955,323 @@ static int eng_zdepth_to_guest(u32 slot)
+@@ -2946,6 +2959,323 @@ static int eng_zdepth_to_guest(u32 slot)
      return 1;
  }
  
@@ -932,7 +982,7 @@ index d2c8e021..f858761c 100644
  /* A depth write or clear through the current zeta, recorded with what the
   * guest-memory copy needs to lay it out. */
  static void eng_zdepth_wrote(u32 slot, const rsx_dsp_surface* sf)
-@@ -5822,7 +6148,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -5822,7 +6152,9 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
              const unsigned long long ta0 = eng_tk();
              const eng_unit_again* a = ua_find(u, ureg, usz1);
              u32 hnd = 0;
@@ -943,7 +993,7 @@ index d2c8e021..f858761c 100644
                  hnd = eng_texture_slot(a->location, a->offset, a->format, a->w, a->h, a->levels, a->pitch, (int)a->cube,
                                         a->remap, a->depth);
              s_tk_ua += eng_tk() - ta0;
-@@ -5865,6 +6193,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -5865,6 +6197,10 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
          const int compressed = base_fmt == RSX_TEX_FMT_DXT1 ||
                                 base_fmt == RSX_TEX_FMT_DXT23 ||
                                 base_fmt == RSX_TEX_FMT_DXT45;
@@ -954,7 +1004,7 @@ index d2c8e021..f858761c 100644
          for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
              if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
                  g.surfaces[i].offset != t.offset)
-@@ -6095,6 +6427,11 @@ static int pd_capturing(void)
+@@ -6095,6 +6431,11 @@ static int pd_capturing(void)
      if (s_pd.state == 1 && s_pd.after_s &&
          difftime(time(NULL), s_pd.start) >= (double)s_pd.after_s && pd_open_index())
          fprintf(s_pd.index, "from a draw of frame %u, %u s in\n", g.frames, s_pd.after_s);
@@ -966,7 +1016,7 @@ index d2c8e021..f858761c 100644
      return s_pd.state == 2;
  }
  
-@@ -6453,7 +6790,7 @@ static void pd_present(u32 presented)
+@@ -6453,7 +6794,7 @@ static void pd_present(u32 presented)
  {
      st_present();   /* forever360 (hw32) */
      if (s_pd.state == 0) pd_capturing();
@@ -975,7 +1025,7 @@ index d2c8e021..f858761c 100644
          if (pd_open_index())
              fprintf(s_pd.index, "frame %u (after a frame of %u guest draws)\n",
                      g.frames + 1, g.guest_draws);
-@@ -7342,6 +7679,24 @@ static void eng_present(u32 buffer_id)
+@@ -7342,6 +7683,24 @@ static void eng_present(u32 buffer_id)
                      eng_tex_idle_frames(), g.frames, low, free_mb == ~0u ? 0u : free_mb, g.n_textures, s_tex_aged,
                      s_tex_low, s_tex_emergency);
      }
@@ -1324,7 +1374,7 @@ index dc6ddd45..4e93fd99 100644
          u32 lo = control1 & 0xFFu;
          switch (lo) {
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index cbbac65c..607a8f42 100644
+index cbbac65c..6ec18751 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -45,7 +45,7 @@
@@ -1354,6 +1404,20 @@ index cbbac65c..607a8f42 100644
      "    float4 hi = floor(v * 0.0000152587890625);\n"
      "    float4 rest = v - hi * 65536.0;\n"
      "    float4 mid = floor(rest * 0.00390625);\n"
+@@ -4535,7 +4536,13 @@ static u32 vk_eng_depth_as_color(void* user, u32 depth, u32 w, u32 h, u32 rsx_fm
+  * War: Ascension selects ~740 distinct fragment programs in its first level on
+  * top of the menu's; with 512 slots every later pipeline failed silently and the
+  * level drew nothing but its clears. */
++#if defined(F360_XSDK)
++/* journey360 (2026-12-17): 1024 on the console, where this table (480 bytes a slot) is committed image memory: 3.75 MB
++ * at 8192. Journey has 79 programs; its intro made 32 pipelines. A full table says so in the log. */
++#define VK_ENG_MAX_PIPE   1024
++#else
+ #define VK_ENG_MAX_PIPE   8192
++#endif
+ #define VK_ENG_TOPOLOGIES 5
+ #define VK_ENG_FB_CACHE   64
+ 
 diff --git a/libs/video/tests/test_gcm_fifo_user_command.c b/libs/video/tests/test_gcm_fifo_user_command.c
 index cb5e741d..941e0301 100644
 --- a/libs/video/tests/test_gcm_fifo_user_command.c
@@ -1486,6 +1550,35 @@ index 35daebb3..29084bed 100644
  int  rsx_live_draw_enabled(void) { return 0; }
  void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
  int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
+diff --git a/runtime/memory/vm.h b/runtime/memory/vm.h
+index 5d211273..8e694507 100644
+--- a/runtime/memory/vm.h
++++ b/runtime/memory/vm.h
+@@ -367,6 +367,13 @@ static inline int32_t vm_commit_lazy(uint32_t addr, uint32_t size, int* fresh)
+ #if defined(F360_XSDK)
+     extern int rh_commit_lazy(uint32_t addr, uint32_t size);
+     if (VM_READY && rh_commit_lazy(addr, VM_ALIGN_UP(size, VM_PAGE_SIZE)) == 1) { *fresh = 1; return CELL_OK; }
++#elif defined(F360_CONSOLE) && defined(__linux__)
++    /* journey360 (2026-12-17): the test host as the console, so its resident pages are what the console commits (the
++     * second console boot ran out of memory at the title; rehost_main.c [resident]): the same ranges left to come
++     * zero on first touch (rehost_xsdk.c rh_commit_lazy's test), not touched whole by the caller's memset.
++     * vm_decommit_lazy gives them back the same way. */
++    if (VM_READY && size >= 0x100000u && addr >= 0x10000000u && addr + VM_ALIGN_UP(size, VM_PAGE_SIZE) <= 0x1D7F0000u &&
++        vm_commit(addr, size) == CELL_OK) { *fresh = 1; return CELL_OK; }
+ #endif
+     return vm_commit(addr, size);
+ }
+@@ -378,6 +385,10 @@ static inline void vm_decommit_lazy(uint32_t addr, uint32_t size)
+ #if defined(F360_XSDK)
+     extern void rh_decommit_lazy(uint32_t addr, uint32_t size);
+     rh_decommit_lazy(addr, VM_ALIGN_UP(size, VM_PAGE_SIZE));
++#elif defined(F360_CONSOLE) && defined(__linux__)
++    size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
++    if (VM_READY && size >= 0x100000u && addr >= 0x10000000u && addr + size <= 0x1D7F0000u)
++        (void)madvise(vm_base + addr, size, MADV_DONTNEED);   /* zero and not resident again, as a decommit */
+ #else
+     (void)addr; (void)size;
+ #endif
 diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
 index 07df8216..46299950 100644
 --- a/runtime/ppu/ppu_fs.cpp
@@ -1973,6 +2066,57 @@ index a95827ee..e9fa6833 100644
              else spu_lean_put_copy(ctx, lsa, ea, size);
              eng->tag_completed |= bit;
          }
+diff --git a/runtime/spu/spu_coh_bitmap.h b/runtime/spu/spu_coh_bitmap.h
+index 12d3cb3d..ae571f3e 100644
+--- a/runtime/spu/spu_coh_bitmap.h
++++ b/runtime/spu/spu_coh_bitmap.h
+@@ -33,6 +33,8 @@ extern "C" {
+ #endif
+ 
+ #define SPU_COH_LINE_SHIFT  7   /* 128-byte lines */
++/* journey360: the console's bitmap covers its guest memory, which ends at 0x30000000 (spu_coherency.c) */
++#define SPU_COH_CONSOLE_LINES (0x30000000u >> SPU_COH_LINE_SHIFT)
+ 
+ /* One bit per line over the 32-bit guest address space; spu_coherency.c
+  * publishes it on the first reservation and only ever sets bits. */
+@@ -43,6 +45,9 @@ static inline int spu_coh_line_reserved(uint32_t addr)
+     const unsigned char* bits = g_spu_coh_bits;
+     if (!bits) return 0;
+     const uint32_t line = addr >> SPU_COH_LINE_SHIFT;
++#if defined(F360_XSDK)
++    if (line >= SPU_COH_CONSOLE_LINES) return 0;
++#endif
+     return (bits[line >> 3] >> (line & 7)) & 1;
+ }
+ 
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index 10a9f119..485c08fa 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -129,7 +129,14 @@ void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort();
+  * line outside a hardcoded window would be silently non-coherent, which is the
+  * failure this whole file exists to remove.
+  * ===========================================================================*/
++#if defined(F360_XSDK)
++/* journey360 (2026-12-17): the console's guest memory ends at 0x30000000 (the title's address space), so 768 KB, not
++ * 4 MB of committed image memory (the second console boot ran out of memory at the title). spu_coh_bitmap.h's
++ * reader stops at the same bound. */
++#define SPU_COH_LINES       SPU_COH_CONSOLE_LINES
++#else
+ #define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
++#endif
+ #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
+ 
+ static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
+@@ -168,7 +175,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+      * the bitmap byte. */
+     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
+     const unsigned char bit = (unsigned char)(1u << (line & 7));
+-    if (!(s_coh_bitmap[line >> 3] & bit))
++    if (line < SPU_COH_LINES && !(s_coh_bitmap[line >> 3] & bit))
+         s_coh_bitmap[line >> 3] |= bit;
+     if (!g_spu_coh_bits)
+         g_spu_coh_bits = s_coh_bitmap;
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
 index 6d1815d0..9aa17bc2 100644
 --- a/runtime/spu/spu_dma.h
@@ -2175,7 +2319,7 @@ index 6d63141f..0d16e4c3 100644
      s_is_tot = 0; s_is_t0 = now;
  }
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index d3a3686c..eb3a00b3 100644
+index d3a3686c..7f77dbb0 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -62,7 +62,7 @@ uint64_t spu_workload_fingerprint(const void* data, size_t n)
@@ -2233,7 +2377,29 @@ index d3a3686c..eb3a00b3 100644
  spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint)
  {
      for (unsigned i = 0; i < s_registry_count; i++)
-@@ -1135,6 +1174,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+@@ -1034,16 +1073,17 @@ static DWORD WINAPI spu_async_thread(LPVOID p) {
+ }
+ #else
+ #if defined(F360_XSDK) && !defined(F360_SPU_JOB_STACK)
+-/* The test host measured 336 and 337 KB deep for the game's two job threads after 200 s (work/run/hw01r): 2 MB is
+- * six times that, against the 1 MB default and the 256 MB the console refused. */
+-#define F360_SPU_JOB_STACK (2u << 20)
++/* The test host measured 336 and 337 KB deep for the game's two job threads after 200 s (work/run/hw01r), and
++ * journey360's eight 334-336 KB to the intro (run 134). journey360 (2026-12-17): 1 MB, three times that, where 2 MB
++ * was: every thread's stack is committed memory, and the second console boot ran out of memory at the title. */
++#define F360_SPU_JOB_STACK (1u << 20)
+ #endif
+ #if defined(F360_CONSOLE) && defined(__linux__)
+ /* forever360's big-endian test host: how deep each SPU job thread's stack went, to size the console's (where a
+  * thread's whole stack is committed memory and an overflow hangs the console). glibc maps the 256 MB untouched, so
+  * the lowest word that isn't zero marks the depth. A thread measures itself as it ends (its stack is unmapped
+  * then); spu_async_report_stacks measures the ones still running. */
+-enum { SPU_STACK_SLOTS = 8 };
++enum { SPU_STACK_SLOTS = 24 };   /* journey360: 8 filled up before the job workers' */
+ static struct { uintptr_t lo, hi; volatile size_t done_depth; volatile int done; } s_spu_stacks[SPU_STACK_SLOTS];
+ static unsigned s_spu_stack_count;
+ 
+@@ -1135,6 +1175,7 @@ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
      int image_id = 0;
      for (unsigned i = 0; i < s_registry_count; i++)
          if (s_registry[i].fp == fp) { fn = s_registry[i].fn; image_id = s_registry[i].image_id; break; }
