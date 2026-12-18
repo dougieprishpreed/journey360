@@ -233,6 +233,244 @@ static size_t rh_patch_probes(uint8_t* tramp, size_t room)
     return used;
 }
 
+/* ---- AltiVec instructions the Xenon lacks ------------------------------------------------------------------------
+ * The Xenon's VMX dropped AltiVec's integer multiplies and multiply-sums and the pixel packs: on the console each is
+ * an illegal instruction (C000001D), while the test host's qemu runs them as a Cell does. The fifth console boot ended
+ * on one after the logos (vmsumshm at HotLoadUAGold 0x00F7E564). The game's own code holds 60: 29 vmulouh and 25
+ * vmsumuhm (mostly in pairs, AltiVec's 32-bit multiply), 4 vmsumshm, a vsum4ubs (EBOOT 0x2CDC70) and a vmladduhm
+ * (elfUAGold 0x00F0EFE8). Each becomes `b tramp`. The trampoline drops below the red zone as a syscall's does, saves
+ * r10-r12, stores the operand vectors in its frame, works each element out with scalar loads, mullw and adds, stores
+ * the result there and loads it into vD, restores the registers and returns to site + 4. CR, XER, LR and CTR stay as
+ * they were; vsum4ubs saturates but leaves VSCR[SAT] alone (the game has no mfvscr).
+ * Frame (sp - 512): r10-r12 at 112-135, vA at 144, vB 160, vC 176, vD 192 (all below the 288-byte red zone).
+ * J360_VMX_EMULATE=0 leaves them as they are (the test host runs them natively); J360_VMX_COUNT=1 counts each site's
+ * runs for the heartbeat (the test host's frame clock); J360_VMX_SELFTEST=1 (test host) checks every kind's
+ * trampoline against the instruction itself on random and edge vectors. */
+enum { VMX_KINDS = 5, VMX_TRAMP_WORDS = 84, VMX_SITES_MAX = 128 };
+static const char* const k_vmx_name[VMX_KINDS + 1] = { "?", "vmulouh", "vmsumuhm", "vmsumshm", "vmladduhm", "vsum4ubs" };
+static uint32_t s_vmx_site[VMX_SITES_MAX];
+static uint32_t s_vmx_hits[VMX_SITES_MAX];
+static unsigned s_vmx_n, s_vmx_kind_n[VMX_KINDS + 1], s_vmx_other;
+static int s_vmx_count = -1;
+
+/* 1-5: the five the game uses; -1: another instruction the Xenon lacks; 0: anything else. */
+static int vmx_kind(uint32_t w)
+{
+    if (w >> 26 != 4) return 0;
+    const uint32_t vx = w & 0x7FFu, va = w & 0x3Fu;   /* VX-form xo; VA-form xo (32-47, never a VX-form's low bits) */
+    if (vx == 72) return 1;                            /* vmulouh */
+    if (va == 38) return 2;                            /* vmsumuhm */
+    if (va == 40) return 3;                            /* vmsumshm */
+    if (va == 34) return 4;                            /* vmladduhm */
+    if (vx == 1544) return 5;                          /* vsum4ubs */
+    switch (vx) {   /* vmuloub vmulosb vmulosh vmuleub vmuleuh vmulesb vmulesh vpkpx vupkhpx vupklpx vsum4shs vsum2sws
+                     * vsum4sbs vsumsws */
+    case 8: case 264: case 328: case 520: case 584: case 776: case 840: case 782: case 846: case 974: case 1608:
+    case 1672: case 1800: case 1928: return -1;
+    default: break;
+    }
+    if (va == 32 || va == 33 || va == 36 || va == 37 || va == 39 || va == 41) return -1;   /* vmhaddshs ... vmsumshs */
+    return 0;
+}
+
+static uint32_t vmx_d(uint32_t op, uint32_t rt, uint32_t ra, uint32_t d) { return op << 26 | rt << 21 | ra << 16 | (d & 0xFFFFu); }
+static uint32_t vmx_x(uint32_t base, uint32_t rt, uint32_t ra, uint32_t rb) { return base | rt << 21 | ra << 16 | rb << 11; }
+enum { VOP_ADDI = 14, VOP_ADDIS = 15, VOP_LWZ = 32, VOP_LBZ = 34, VOP_STW = 36, VOP_LHZ = 40, VOP_LHA = 42, VOP_STH = 44 };
+enum { VX_STVX = 0x7C0001CEu, VX_LVX = 0x7C0000CEu, VX_MULLW = 0x7C0001D6u, VX_ADD = 0x7C000214u, VX_OR = 0x7C000378u };
+
+/* The trampoline for instruction w (kind 1-5) at host address site, written at t; its length in words. hits: the
+ * site's counter (J360_VMX_COUNT), or NULL. */
+static unsigned vmx_tramp(uint32_t w, int kind, uint8_t* t, const uint8_t* site, uint32_t* hits)
+{
+    const uint32_t vd = (w >> 21) & 31, va = (w >> 16) & 31, vb = (w >> 11) & 31, vc = (w >> 6) & 31;
+    unsigned k = 0;
+#define E(x) put32(t + 4 * k++, (x))
+    E(0xF821FE01u);                                   /* stdu r1,-512(r1) */
+    E(0xF9410070u);                                   /* std r10,112(r1) */
+    E(0xF9610078u);                                   /* std r11,120(r1) */
+    E(0xF9810080u);                                   /* std r12,128(r1) */
+    if (hits) {
+        const uint32_t h = (uint32_t)(uintptr_t)hits;
+        E(vmx_d(VOP_ADDIS, 10, 0, (h + 0x8000u) >> 16));   /* lis r10,hits@ha */
+        E(vmx_d(VOP_LWZ, 11, 10, h));
+        E(vmx_d(VOP_ADDI, 11, 11, 1));
+        E(vmx_d(VOP_STW, 11, 10, h));
+    }
+    E(vmx_d(VOP_ADDI, 11, 1, 144)); E(vmx_x(VX_STVX, va, 0, 11));
+    E(vmx_d(VOP_ADDI, 11, 1, 160)); E(vmx_x(VX_STVX, vb, 0, 11));
+    if (kind >= 2 && kind <= 4) { E(vmx_d(VOP_ADDI, 11, 1, 176)); E(vmx_x(VX_STVX, vc, 0, 11)); }
+    switch (kind) {
+    case 1:   /* vmulouh: word i = A.uh[2i+1] * B.uh[2i+1] */
+        for (uint32_t i = 0; i < 4; i++) {
+            E(vmx_d(VOP_LHZ, 10, 1, 146 + 4 * i)); E(vmx_d(VOP_LHZ, 11, 1, 162 + 4 * i));
+            E(vmx_x(VX_MULLW, 10, 10, 11)); E(vmx_d(VOP_STW, 10, 1, 192 + 4 * i));
+        }
+        break;
+    case 2: case 3: {   /* vmsumuhm, vmsumshm: word i = A.h[2i]*B.h[2i] + A.h[2i+1]*B.h[2i+1] + C.w[i], modulo 2^32 */
+        const uint32_t ld = kind == 2 ? VOP_LHZ : VOP_LHA;
+        for (uint32_t i = 0; i < 4; i++) {
+            E(vmx_d(ld, 10, 1, 144 + 4 * i)); E(vmx_d(ld, 11, 1, 160 + 4 * i)); E(vmx_x(VX_MULLW, 10, 10, 11));
+            E(vmx_d(ld, 11, 1, 146 + 4 * i)); E(vmx_d(ld, 12, 1, 162 + 4 * i)); E(vmx_x(VX_MULLW, 11, 11, 12));
+            E(vmx_x(VX_ADD, 10, 10, 11)); E(vmx_d(VOP_LWZ, 11, 1, 176 + 4 * i)); E(vmx_x(VX_ADD, 10, 10, 11));
+            E(vmx_d(VOP_STW, 10, 1, 192 + 4 * i));
+        }
+        break; }
+    case 4:   /* vmladduhm: halfword i = A.h[i]*B.h[i] + C.h[i], modulo 2^16 */
+        for (uint32_t i = 0; i < 8; i++) {
+            E(vmx_d(VOP_LHZ, 10, 1, 144 + 2 * i)); E(vmx_d(VOP_LHZ, 11, 1, 160 + 2 * i)); E(vmx_x(VX_MULLW, 10, 10, 11));
+            E(vmx_d(VOP_LHZ, 11, 1, 176 + 2 * i)); E(vmx_x(VX_ADD, 10, 10, 11)); E(vmx_d(VOP_STH, 10, 1, 192 + 2 * i));
+        }
+        break;
+    case 5:   /* vsum4ubs: word i = A.ub[4i] + ... + A.ub[4i+3] + B.w[i], in 64 bits, saturated to 0xFFFFFFFF */
+        for (uint32_t i = 0; i < 4; i++) {
+            E(vmx_d(VOP_LBZ, 10, 1, 144 + 4 * i));
+            for (uint32_t j = 1; j < 4; j++) { E(vmx_d(VOP_LBZ, 11, 1, 144 + 4 * i + j)); E(vmx_x(VX_ADD, 10, 10, 11)); }
+            E(vmx_d(VOP_LWZ, 11, 1, 160 + 4 * i)); E(vmx_x(VX_ADD, 10, 10, 11));
+            E(0x78000022u | 10u << 21 | 11u << 16);   /* srdi r11,r10,32: 1 if the sum passed 32 bits */
+            E(0x7C0000D0u | 11u << 21 | 11u << 16);   /* neg r11,r11 */
+            E(vmx_x(VX_OR, 10, 10, 11));               /* or r10,r10,r11 */
+            E(vmx_d(VOP_STW, 10, 1, 192 + 4 * i));
+        }
+        break;
+    default: break;
+    }
+    E(vmx_d(VOP_ADDI, 11, 1, 192)); E(vmx_x(VX_LVX, vd, 0, 11));
+    E(0xE9410070u);                                   /* ld r10,112(r1) */
+    E(0xE9610078u);                                   /* ld r11,120(r1) */
+    E(0xE9810080u);                                   /* ld r12,128(r1) */
+    E(0x38210200u);                                   /* addi r1,r1,512 */
+    {   const uint64_t from = (uint64_t)(uintptr_t)(t + 4 * k);
+        E(branch(from, (uint64_t)(uintptr_t)site + 4)); }
+#undef E
+    return k;
+}
+
+static size_t rh_patch_xenon_vmx(uint8_t* code, uint32_t code_va, uint32_t code_size, uint8_t* extra, size_t room)
+{
+    {   const char* e = getenv("J360_VMX_EMULATE");
+        if (e && *e == '0') return 0; }
+    if (s_vmx_count < 0) {
+        const char* e = getenv("J360_VMX_COUNT");
+        s_vmx_count = e && *e == '1';
+#if !defined(F360_XSDK)
+        /* the counter's lis sign-extends in 64-bit mode */
+        if (s_vmx_count && (uint64_t)(uintptr_t)s_vmx_hits + sizeof s_vmx_hits > 0x80000000ull) {
+            fprintf(stderr, "[rehost] J360_VMX_COUNT: the counters are above 2 GB, not counted\n");
+            s_vmx_count = 0;
+        }
+#endif
+    }
+    size_t used = 0;
+    for (uint32_t off = 0; off + 4 <= code_size; off += 4) {
+        const uint32_t w = be32(code + off);
+        const int kind = vmx_kind(w);
+        if (!kind) continue;
+        if (kind < 0) {
+            s_vmx_other++;
+            fprintf(stderr, "[rehost] Xenon VMX: 0x%08X holds 0x%08X, an instruction the Xenon lacks that nothing "
+                            "emulates\n", (unsigned)(code_va + off), (unsigned)w);
+            continue;
+        }
+        if (used + VMX_TRAMP_WORDS * 4 > room) { fprintf(stderr, "[rehost] Xenon VMX: out of trampoline room\n"); break; }
+        uint32_t* hits = NULL;
+        if (s_vmx_n < VMX_SITES_MAX) {
+            s_vmx_site[s_vmx_n] = code_va + off;
+            if (s_vmx_count) hits = &s_vmx_hits[s_vmx_n];
+        }
+        s_vmx_n++;
+        uint8_t* t = extra + used;
+        const unsigned words = vmx_tramp(w, kind, t, code + off, hits);
+        put32(code + off, branch((uint64_t)(uintptr_t)(code + off), (uint64_t)(uintptr_t)t));
+        used += ((size_t)words * 4 + 15u) & ~(size_t)15u;
+        s_vmx_kind_n[kind]++;
+    }
+    return used;
+}
+
+/* J360_VMX_COUNT=1: " site xN" for each site that ran, from *at on, into out; 0 once none are left. */
+int rh_vmx_hits_text(unsigned* at, char* out, size_t size)
+{
+    size_t n = 0;
+    out[0] = 0;
+    if (s_vmx_count <= 0) return 0;
+    for (; *at < s_vmx_n && *at < VMX_SITES_MAX; ++*at) {
+        const uint32_t h = s_vmx_hits[*at];
+        if (!h) continue;
+        if (n + 24 > size) break;
+        n += (size_t)snprintf(out + n, size - n, " %06X x%u", (unsigned)s_vmx_site[*at], (unsigned)h);
+    }
+    return n != 0;
+}
+
+#if !defined(F360_XSDK)
+/* J360_VMX_SELFTEST=1: for each kind and a few register choices (vD apart from and equal to each source, every
+ * register-field bit set somewhere; volatile vectors only), `lvx vA; lvx vB; lvx vC; insn; stvx vD; blr` runs as it
+ * is (qemu does these as a Cell) and with the instruction through its trampoline, on random and edge vectors. */
+static void rh_vmx_selftest(uint8_t* room, size_t size)
+{
+    if (!getenv("J360_VMX_SELFTEST")) return;
+    if (size < 64 + VMX_TRAMP_WORDS * 4) { fprintf(stderr, "[vmx] self-test: no room\n"); return; }
+    static const uint32_t base[VMX_KINDS + 1] = { 0, 0x10000048u, 0x10000026u, 0x10000028u, 0x10000022u, 0x10000608u };
+    static const uint8_t regs[][4] = { { 4, 1, 2, 3 }, { 1, 1, 2, 3 }, { 2, 1, 2, 3 }, { 3, 1, 2, 3 },
+                                       { 19, 18, 17, 16 }, { 16, 19, 18, 17 }, { 8, 4, 2, 1 }, { 0, 12, 10, 9 } };
+    static const uint16_t edges[] = { 0x0000, 0xFFFF, 0x8000, 0x7FFF, 0x0001, 0x00FF, 0xFF00, 0x8001 };
+    static uint8_t in[3][16] __attribute__((aligned(16)));
+    static uint8_t o1[16] __attribute__((aligned(16))), o2[16] __attribute__((aligned(16)));
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    unsigned runs = 0, bad = 0;
+    for (int kind = 1; kind <= VMX_KINDS; kind++) {
+        const int va_form = kind >= 2 && kind <= 4;
+        unsigned kind_bad = 0;
+        for (size_t r = 0; r < sizeof regs / sizeof regs[0]; r++) {
+            const uint32_t d = regs[r][0], a = regs[r][1], b = regs[r][2], c = regs[r][3];
+            const uint32_t insn = base[kind] | d << 21 | a << 16 | b << 11 | (va_form ? c << 6 : 0);
+            uint8_t* const nat = room;
+            uint8_t* const emu = room + 32;
+            uint8_t* const tr = room + 64;
+            const uint32_t snip[6] = { vmx_x(VX_LVX, a, 0, 3), vmx_x(VX_LVX, b, 0, 4), vmx_x(VX_LVX, c, 0, 5), insn,
+                                       vmx_x(VX_STVX, d, 0, 6), 0x4E800020u /* blr */ };
+            for (int i = 0; i < 6; i++) { put32(nat + 4 * i, snip[i]); put32(emu + 4 * i, snip[i]); }
+            vmx_tramp(insn, kind, tr, emu + 12, NULL);
+            put32(emu + 12, branch((uint64_t)(uintptr_t)(emu + 12), (uint64_t)(uintptr_t)tr));
+            rh_code_flush(room, 64 + VMX_TRAMP_WORDS * 4);
+            for (int it = 0; it < 2000; it++) {
+                for (int v = 0; v < 3; v++)
+                    for (int h = 0; h < 8; h++) {
+                        rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+                        const uint32_t x = (uint32_t)(rng >> 33);
+                        const uint16_t hw = (x & 3) == 0 ? edges[(x >> 2) & 7] : (uint16_t)(x >> 8);
+                        in[v][2 * h] = (uint8_t)(hw >> 8);
+                        in[v][2 * h + 1] = (uint8_t)hw;
+                    }
+                uint64_t args[9] = { (uintptr_t)in[0], (uintptr_t)in[1], (uintptr_t)in[2], (uintptr_t)o1 }, out[2];
+                memset(o1, 0x5A, 16);
+                memset(o2, 0xA5, 16);
+                /* the trampoline first: one that left vD alone would otherwise inherit the native result */
+                args[3] = (uintptr_t)o2;
+                rh_enter((uint64_t)(uintptr_t)emu, 0, 0, args, out);
+                args[3] = (uintptr_t)o1;
+                rh_enter((uint64_t)(uintptr_t)nat, 0, 0, args, out);
+                runs++;
+                if (!memcmp(o1, o2, 16)) continue;
+                if (kind_bad++ < 3) {
+                    char s[200];
+                    size_t n = 0;
+                    for (int i = 0; i < 16; i++) n += (size_t)snprintf(s + n, sizeof s - n, "%02X", o1[i]);
+                    n += (size_t)snprintf(s + n, sizeof s - n, " native, ");
+                    for (int i = 0; i < 16; i++) n += (size_t)snprintf(s + n, sizeof s - n, "%02X", o2[i]);
+                    fprintf(stderr, "[vmx] self-test: %s v%u,v%u,v%u,v%u differs: %s trampoline\n", k_vmx_name[kind],
+                            (unsigned)d, (unsigned)a, (unsigned)b, (unsigned)c, s);
+                }
+            }
+        }
+        bad += kind_bad;
+        fprintf(stderr, "[vmx] self-test: %s: %u of %u runs differ\n", k_vmx_name[kind], kind_bad,
+                (unsigned)(2000 * (sizeof regs / sizeof regs[0])));
+    }
+    fprintf(stderr, "[vmx] self-test: %u runs, %u differ\n", runs, bad);
+}
+#endif
+
 /* ---- the game's r13: guest TLS ---------------------------------------------------------------------------------
  * On the PS3, r13 is the PPU thread's TLS pointer (its block + 0x7000), and the game's C library reaches its
  * per-thread state through it: 26 `addis rX,r13,0` in .text, then rX-relative accesses (_Mbtowc's shift state at
@@ -658,6 +896,17 @@ int rh_load(const char* elf_path, const char* patch_path, rh_image* img)
                                   extra + plat, RH_PLATFORM_EXTRA - plat);
     }
     if (plat) fprintf(stderr, "[rehost] platform rewrites: 0x%zX bytes of trampolines\n", plat);
+    {   /* AltiVec instructions the Xenon lacks, in the EBOOT's .text and each module's code */
+        size_t v = rh_patch_xenon_vmx(img->pool, img->code_va, text_end - img->code_va, extra + plat,
+                                      RH_PLATFORM_EXTRA - plat);
+        for (unsigned k = 0; k < nmod; k++)
+            v += rh_patch_xenon_vmx((uint8_t*)(uintptr_t)rh_host_code(mods[k].code_va), mods[k].code_va,
+                                    mods[k].code_size, extra + plat + v, RH_PLATFORM_EXTRA - plat - v);
+        fprintf(stderr, "[rehost] Xenon VMX: %u instructions the Xenon lacks emulated (%u vmulouh, %u vmsumuhm, "
+                        "%u vmsumshm, %u vmladduhm, %u vsum4ubs) in 0x%zX bytes of trampolines, %u with no emulation%s\n",
+                s_vmx_n, s_vmx_kind_n[1], s_vmx_kind_n[2], s_vmx_kind_n[3], s_vmx_kind_n[4], s_vmx_kind_n[5], v,
+                s_vmx_other, s_vmx_count > 0 ? "; counted (J360_VMX_COUNT)" : "");
+        plat += v; }
     plat += rh_patch_probes(extra + plat, RH_PLATFORM_EXTRA - plat);
     rh_game_patches();
     /* hw28 (forever360): the GCM command-buffer-full callback. cellGcmSetupContext gives the game's context a callback
@@ -682,6 +931,10 @@ int rh_load(const char* elf_path, const char* patch_path, rh_image* img)
         }
     }
     rh_code_flush(img->pool, img->pool_size);
+#if !defined(F360_XSDK)
+    {   const size_t st = ((plat + 15u) & ~(size_t)15u) + 64u;   /* past the GCM callback's stub */
+        if (st < RH_PLATFORM_EXTRA) rh_vmx_selftest(extra + st, RH_PLATFORM_EXTRA - st); }
+#endif
 
     /* The entry descriptor (now patched) and the TOC it names. */
     img->toc = g32(img->entry_opd + 4);

@@ -75,7 +75,10 @@ of the sound streams) are stored shortened, and the port finds them under those 
   switched off.
   The fourth stopped on the black loading screen after the logos: a debug print from the game's SPU code made the
   game's own print routine crash, because the console places thread stacks at different addresses than a PS3. That
-  routine is fixed in this candidate, and the third boot's freeze was very likely the same crash.
+  routine is fixed, and the third boot's freeze was very likely the same crash.
+  The fifth crashed to the dashboard after the logos: the game's code uses a few vector multiply instructions the
+  360's processor doesn't have (the PS3's does). This candidate replaces each of them with code that does the same
+  sums a different way.
 - Next: console test results, then whatever they show.
 
 ## Credits

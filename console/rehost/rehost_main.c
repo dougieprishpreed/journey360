@@ -549,6 +549,10 @@ static void* heartbeat(void* arg)
             if (++on_line == 5) { xsdk_log_write("[beat] %u s:%s", s, trail); n = 0; on_line = 0; trail[0] = 0; }
         }
         if (on_line) xsdk_log_write("[beat] %u s:%s", s, trail);
+        {   /* J360_VMX_COUNT=1: the emulated AltiVec sites that ran (rehost.c) */
+            extern int rh_vmx_hits_text(unsigned* at, char* out, size_t size);
+            unsigned at = 0;
+            while (rh_vmx_hits_text(&at, trail, sizeof trail)) xsdk_log_write("[vmx] %u s:%s", s, trail); }
         if (s % 10 == 0) time_report();
         /* Out of the file system's cache onto the USB (xsdk patch 0004): hw07 froze and the log ended at the 8 s beat,
          * which may only be where the cache was last written, not where the console stopped. */
@@ -567,7 +571,14 @@ static void* frame_clock(void* arg)
     extern void rsx_draw_engine_present(void);
     const int capture = j360_capture_start();
     if (capture) fprintf(stderr, "[rehost] draw engine on for RSX_REPLAY_CAPTURE\n");
-    for (;;) {
+    for (unsigned tick = 1;; tick++) {
+        if (tick % 625 == 0) {   /* ~10 s: J360_VMX_COUNT=1's emulated AltiVec sites that ran (rehost.c) */
+            extern int rh_vmx_hits_text(unsigned* at, char* out, size_t size);
+            char line[448];
+            unsigned at = 0;
+            while (rh_vmx_hits_text(&at, line, sizeof line))
+                fprintf(stderr, "[vmx] flip %u:%s\n", (unsigned)s_flips, line);
+        }
         cellGcmTickVBlank();
         cellGcmTickFlip();
         if (cellGcm_take_flip_pending()) {

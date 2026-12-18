@@ -153,6 +153,27 @@ interpreter, SPU work whose results nothing reads, and lifted code size.
 - Staged: E:\Apps\journey360\default.xex, SHA-256 39BE473B..., 32,489,472 bytes; the .prxb files and rehost.bin
   are unchanged (no need to run 360convert again). After the next boot: default.log, f360_tail.txt and
   f360_watch.txt. The title loads behind a black screen for about 20 s after the logos (flips go on).
+- **Fifth console boot** (39BE473B): crashed to the dashboard after the logos. The SPU print went through this time
+  (`SPU Thread(0x0)`, then `[SPU] write_spu_mb: thread 0x0 not found`), and right after it, at ~42 s, the main
+  thread hit `[fault] code C000001D at 85381564 (guest 00F7E564) ... parameter 12A559E8`: an illegal instruction, the
+  parameter being its word, `vmsumshm v21,v5,v11,v7` in HotLoadUAGold (0x00F50000 + 0x2E564). The Xenon's VMX lacks
+  AltiVec's integer multiplies and sums; build_console.sh's xenon_vmx_check scans only f360, and qemu runs them as a
+  Cell does, so the game's own 60 went unnoticed: 29 vmulouh, 25 vmsumuhm (mostly in pairs, AltiVec's 32-bit
+  multiply), 4 vmsumshm, a vsum4ubs (EBOOT 0x2CDC70) and a vmladduhm (elfUAGold 0x00F0EFE8). No other Xenon gap in
+  the game's code (no mfvscr/mtvscr, no unusual SPRs; `attn` words are data). This time the fault handler's
+  XamLoaderTerminateTitle reached the dashboard.
+  - rehost.c `rh_patch_xenon_vmx` (both hosts; `J360_VMX_EMULATE=0` for none): each site becomes `b tramp`; the
+    trampoline drops to sp - 512 (below the red zone), saves r10-r12, stores the operand vectors, works the elements
+    out with lhz/lha/lbz, mullw and adds (vsum4ubs saturates in 64 bits; VSCR[SAT] untouched), stores the result,
+    lvx's it into vD, restores and returns. CR/XER/LR/CTR untouched. Log: `[rehost] Xenon VMX: 60 ... emulated`.
+  - `J360_VMX_SELFTEST=1` (test host): every kind on 8 register choices (vD apart from and equal to each source),
+    2000 random/edge vectors each, trampoline first then the native instruction: 80,000 runs, 0 differ (run 140).
+  - `J360_VMX_COUNT=1`: `[vmx]` lines of per-site runs (heartbeat on the console, every ~10 s on the test host).
+    Run 141 (title, 420 s, flip 762, no fault, 130 SPU prints): ~290 vsum4ubs and ~54 per HotLoadUAGold site a
+    flip, the six EBOOT 0x1879xx sites 257 in all: ~0.1 ms a frame at most on the console. Not worth more.
+- Staged: E:\Apps\journey360\default.xex, SHA-256 BADF4002..., 32,493,568 bytes; the .prxb files and rehost.bin
+  are unchanged (no need to run 360convert again). After the next boot: default.log, f360_tail.txt and
+  f360_watch.txt.
 - For the console: frame rate in the intro and walking, `[jobprof]` every 10 s and `[spu-interp]` every 60 s (it
   should stay near zero). Test-host shares of job time at the title: image 38 SandTextureBlit ~24%, image 5 cloth
   ~11%, image 8 ~9%, image 30 ~7%: the candidates for native rewrites once the console's own times are in.
