@@ -491,6 +491,8 @@ static void time_report(void)
         } }
     {   extern void rh_guest_commit_report(void);   /* journey360 (sixth boot): committed guest memory by range */
         rh_guest_commit_report(); }
+    {   extern void rh_gpu_pool_report(void);
+        rh_gpu_pool_report(); }
 #endif
 }
 
@@ -499,8 +501,10 @@ static void time_report(void)
  * committed. */
 static unsigned rh_title_free_mb(void)
 {
-    MM_QUERY_STATISTICS_RESULT mm = { .size = sizeof mm };
-    return NT_SUCCESS(MmQueryStatistics(&mm)) ? mm.title.available_pages / 256u : ~0u;
+    extern uint32_t pgr_op_free_mb(void);           /* journey360: platform/rehost_xsdk.c, */
+    extern unsigned rh_gpu_pool_free_mb(void);      /* and what is left of the graphics memory taken at boot */
+    const uint32_t free_mb = pgr_op_free_mb();
+    return free_mb == ~0u ? ~0u : free_mb + rh_gpu_pool_free_mb();
 }
 
 /* Once a second for two minutes, then every ten: where the renderer is, what it has done, and what each guest
@@ -690,6 +694,8 @@ static void rh_residency_report(unsigned secs)
         unsigned p4 = 0, c64 = 0, z64 = 0;
         for (uint32_t c = k[r].lo; c < k[r].hi; c += 0x10000u) {   /* a 64 KB chunk at a time: parts may be unmapped */
             if (mincore(vm_base + c, 0x10000u, vec) != 0) continue;
+            {   extern int j360_pager_managed(uint32_t ea);   /* its report says; reading a block would open it */
+                if (j360_pager_managed(c)) continue; }
             unsigned any = 0;
             for (unsigned i = 0; i < 16; i++) { p4 += vec[i] & 1u; any |= vec[i] & 1u; }
             c64 += any;
@@ -869,6 +875,8 @@ int main(int argc, char** argv)
 
     for (size_t i = 0; i < sizeof k_regions / sizeof k_regions[0]; i++)
         if (rh_map_fixed(k_regions[i].addr, k_regions[i].size)) return 1;
+    {   extern void rh_host_pager_init(void);   /* journey360: J360_PAGER_BUDGET=<MB>, the pager as on the console */
+        rh_host_pager_init(); }
     {   /* F360_TEX_LOG=2: no renderer here, so a backend that only hashes the textures the game binds, to compare its
          * guest bytes with the PC's (hw12: the console's DXT textures came out as noise). */
         const char* e = getenv("F360_TEX_LOG");

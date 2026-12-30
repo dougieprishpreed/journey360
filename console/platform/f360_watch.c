@@ -230,6 +230,11 @@ static uint32_t watcher(void* context)
             n = put(b, n, sizeof b, "  gpu memory: making %u KB (for %u ms), %u KB live, %u refused\n", (unsigned)mk,
                     mk ? (unsigned)((uint32_t)now_ms() - t0) : 0u, (unsigned)g_j360_gpu_live_kb,
                     (unsigned)g_j360_gpu_refused); }
+        {   /* journey360 (2026-12-29): the guest memory pager (rehost/j360_pager.c) and its stops */
+            extern void rh_pager_watch(char* to, unsigned bytes);
+            static char pg[420];
+            rh_pager_watch(pg, sizeof pg);
+            n = put(b, n, sizeof b, "  %s\n", pg); }
         {   /* hw50: the GPU's progress (a swap's fence standing while swaps go on: the GPU stopped), the renderer, the
              * jobs. hw49's load stopped the whole console within 200 ms of a record that showed nothing amiss. */
             XsdkGpuStats gs;   /* hw51: the snapshot of present s_gpu_snap_n (f360_watch_gpu_tick) */

@@ -87,6 +87,10 @@ of the sound streams) are stored shortened, and the port finds them under those 
   that it couldn't draw into the larger format. Smaller buffers and thread stacks save a few MB more.
   If this candidate misbehaves, a `j360_env.txt` file beside `default.xex` can switch parts off without a new build:
   `J360_TEX_RELEASE=0` keeps the game's texture copies, `J360_FP16_TARGETS=16` keeps the full-size colour target.
+  The seventh crashed to the dashboard after the logos, again out of memory while the title loaded.
+- Round 9: Journey keeps the whole game's shared art in memory, about 60 MB more than the 360 has left for it. Memory the
+  game isn't using is now compressed in the background and unpacked the moment the game touches it. The graphics
+  memory is set aside in one piece at the start. In `j360_env.txt`, `J360_PAGER=0` switches the compression off.
 - Next: console test results, then whatever they show.
 
 ## Credits

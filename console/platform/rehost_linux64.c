@@ -1,12 +1,17 @@
 /* forever360 re-host platform layer: ppc64 BE Linux test host (qemu-ppc64). Guest memory is mapped at its own
  * addresses below 4 GB; the code pool is an executable mapping there too. */
 #include "rehost.h"
+#include "j360_pager.h"
+#include "vm.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
@@ -48,37 +53,165 @@ static int wt_test(void)
     if (s_wt_test < 0) { const char* e = getenv("J360_WT_TEST"); s_wt_test = e && *e == '1'; }
     return s_wt_test;
 }
+enum { RSX_LO = VM_RSX_LOCAL_BASE, RSX_HI = VM_RSX_LOCAL_BASE + 0x0DA00000u };   /* tracked, as the console's window */
 static struct sigaction s_wt_old;
+static int s_wt_ready;
 static void wt_segv(int sig, siginfo_t* si, void* uc)
 {
     extern int rsx_wt_fault_rw(uint32_t ea, int write);
     const uintptr_t a = (uintptr_t)si->si_addr;
-    if (a >= 0x20000000u && a < 0x2DA00000u && rsx_wt_fault_rw((uint32_t)a, 1)) return;   /* ours: run it again */
+    if (a < 0x100000000ull && j360_pager_managed((uint32_t)a)) {   /* as rehost_xsdk.c rh_fault_handler */
+        static volatile uint32_t last, again;
+        uint32_t next = 0;
+        const int r = j360_pager_fault((uint32_t)a, &next);
+        if (r == 1) return;
+        if (r == 2 && rsx_wt_fault_rw(next, 1)) return;
+        if (r == 3) {
+            if (last != (uint32_t)a) { last = (uint32_t)a; again = 0; }
+            if (++again < 4096u) return;
+        }
+    }
+    if (a >= RSX_LO && a < RSX_HI && rsx_wt_fault_rw((uint32_t)a, 1)) return;   /* ours: run it again */
+    if (a < 0x100000000ull && j360_pager_rescue((uint32_t)a)) return;
     (void)sig; (void)uc;
     sigaction(SIGSEGV, &s_wt_old, NULL);   /* not ours: the default again, and the access faults into it */
 }
-int f360_wt_init(uint32_t* lo, uint32_t* hi)
+static int wt_handler(void)
 {
-    if (!wt_test()) return -1;
+    if (s_wt_ready) return 0;
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = wt_segv;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGSEGV, &sa, &s_wt_old) != 0) return -1;
-    *lo = 0x20000000u;   /* RSX local memory, as the console's window (rehost_xsdk.c f360_wt_init) */
-    *hi = 0x2DA00000u;
+    s_wt_ready = 1;
+    return 0;
+}
+int f360_wt_init(uint32_t* lo, uint32_t* hi)
+{
+    if (!wt_test() || wt_handler() != 0) return -1;
+    *lo = RSX_LO;   /* RSX local memory, as the console's window (rehost_xsdk.c f360_wt_init) */
+    *hi = RSX_HI;
     fprintf(stderr, "[wt] test host: write tracking by inaccessible pages over 0x%08X-0x%08X (J360_WT_TEST)\n", *lo, *hi);
     return 0;
 }
+
+/* ---- journey360 (2026-12-29): the pager's operations (rehost/j360_pager.c) on the test host, for a run with
+ * J360_PAGER_BUDGET=<MB>: the guest memory the console has room for. "Free" is what is left of it, so the pager works
+ * here as it does there; J360_PAGER_SCALE=<n> stretches its waits to this host's speed. A closed block is read and a
+ * dropped one filled through /proc/self/mem, which goes past page protection: no other thread can see it half done. */
+static int s_mem_fd = -1;
+/* J360_PAGER_FAIL=<percent>: that many of each operation fail, as the console's might (a stop missed, no memory) */
+static int s_fail_pc;
+static int fails(void)
+{
+    static volatile uint32_t n = 12345;
+    if (!s_fail_pc) return 0;
+    const uint32_t v = __atomic_add_fetch(&n, 0x9E3779B9u, __ATOMIC_RELAXED);
+    return (int)((v ^ v >> 15) * 2654435761u >> 16) % 100 < s_fail_pc;
+}
+static unsigned s_budget_mb;
+static uint32_t s_low_kb;
+int pgr_op_protect(uint32_t ea, uint32_t bytes, int noaccess)
+{
+    return mprotect((void*)(uintptr_t)ea, bytes, noaccess ? PROT_NONE : PROT_READ | PROT_WRITE);
+}
+static int pgr_runs(uint32_t ea, uint32_t pages, int noaccess)
+{
+    int r = 0;
+    for (uint32_t p = 0; p < 16; p++) if ((pages >> p) & 1) r |= pgr_op_protect(ea + (p << 12), 0x1000u, noaccess);
+    return r;
+}
+int pgr_op_commit(uint32_t ea) { return pgr_op_free_mb() && !fails() ? pgr_op_protect(ea, 0x10000u, 0) : -1; }
+int pgr_op_close(uint32_t ea) { return fails() ? -1 : pgr_op_protect(ea, 0x10000u, 1); }
+int pgr_op_open(uint32_t ea, uint32_t closed) { return pgr_runs(ea, ~closed & 0xFFFFu, 0); }
+int pgr_op_take(uint32_t ea, void* to) { return !fails() && pread(s_mem_fd, to, 0x10000u, (off_t)ea) == 0x10000 ? 0 : -1; }
+int pgr_op_drop(uint32_t ea)
+{
+    if (fails()) return -1;
+    return pgr_op_protect(ea, 0x10000u, 1) || madvise((void*)(uintptr_t)ea, 0x10000u, MADV_DONTNEED) ? -1 : 0;
+}
+int pgr_op_fill(uint32_t ea, const void* from, uint32_t closed)
+{
+    if (!pgr_op_free_mb() || fails()) return -1;
+    if (from && pwrite(s_mem_fd, from, 0x10000u, (off_t)ea) != 0x10000) return -1;
+    return pgr_op_open(ea, closed);
+}
+static uint8_t* s_store_at;
+uint8_t* pgr_op_store(uint32_t bytes)
+{
+    void* p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return s_store_at = p == MAP_FAILED ? NULL : (uint8_t*)p;
+}
+int pgr_op_store_commit(uint32_t off, int on) { return fails() ? -1 : on ? 0 : madvise(s_store_at + off, 0x10000u, MADV_DONTNEED); }
+uint32_t pgr_op_free_mb(void)
+{
+    const uint32_t kb = j360_pager_resident_kb(), all = s_budget_mb << 10;
+    const uint32_t left = kb < all ? all - kb : 0;
+    if (left < s_low_kb) s_low_kb = left;
+    return left >> 10;
+}
+uint32_t pgr_op_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint32_t)((uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u);
+}
+void pgr_op_sleep(unsigned ms) { const struct timespec t = { 0, (long)ms * 1000000L }; nanosleep(&t, NULL); }
+void pgr_op_log(const char* line) { fprintf(stderr, "%s\n", line); }
+void pgr_op_thread(void) { }
+unsigned pgr_op_stats(char* to, unsigned bytes)
+{
+    return (unsigned)snprintf(to, bytes, "; the budget %u MB, %.1f MB left at least", s_budget_mb, s_low_kb / 1024.0);
+}
+/* vm.h vm_commit: 1 when these are the pager's blocks (committed, and left alone a while: the kernel may write them) */
+int rh_host_commit(uint32_t ea, uint32_t bytes)
+{
+    if (!s_budget_mb || !bytes || !j360_pager_managed(ea) || !j360_pager_managed(ea + bytes - 1u)) return 0;
+    if (j360_pager_commit(ea, bytes) != 0) { fprintf(stderr, "[pager] commit 0x%08X +0x%X: no memory\n", ea, bytes); return 0; }
+    j360_pager_pin(ea, bytes);
+    return 1;
+}
+void rh_host_pager_init(void)
+{
+    const char* const e = getenv("J360_PAGER_BUDGET");
+    if (!e || atoi(e) <= 0) return;
+    s_budget_mb = (unsigned)atoi(e);
+    s_low_kb = s_budget_mb << 10;
+    s_mem_fd = open("/proc/self/mem", O_RDWR);
+    if (s_mem_fd < 0 || wt_handler() != 0) { fprintf(stderr, "[pager] off: no /proc/self/mem or handler\n"); return; }
+    static const uint32_t r[3][2] = { { 0x00070000u, 0x01000000u }, { 0x10000000u, 0x1D7F0000u },
+                                      { VM_RSX_LOCAL_BASE, VM_RSX_LOCAL_BASE + 0x0F900000u } };
+    for (unsigned i = 0; i < 3; i++) {
+        j360_pager_range(r[i][0], r[i][1], i == 0);
+        if (i && mprotect((void*)(uintptr_t)r[i][0], r[i][1] - r[i][0], PROT_NONE) != 0) { fprintf(stderr, "[pager] mprotect\n"); _exit(1); }
+    }
+    if (j360_pager_store() != 0) return;
+    int ok = 1;
+    for (unsigned k = 1; k < 3; k++) {
+        volatile uint32_t* const w = (volatile uint32_t*)(uintptr_t)r[k][0];
+        for (uint32_t i = 0; i < 0x4000u; i++) w[i] = i * 2654435761u >> (i & 1 ? 24 : 12);
+        const int c = j360_pager_check(r[k][0]);
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < 0x4000u; i++) bad += w[i] != i * 2654435761u >> (i & 1 ? 24 : 12);
+        fprintf(stderr, "[pager] self-test at 0x%08X: %d, %u words wrong\n", r[k][0], c, bad);
+        ok &= c == 0 && !bad;
+        j360_pager_free(r[k][0], 0x10000u);
+    }
+    {   const char* const f = getenv("J360_PAGER_FAIL");
+        s_fail_pc = f ? atoi(f) : 0; }
+    if (ok) (void)j360_pager_start();
+}
 int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
 {
+    if (j360_pager_managed(ea)) return j360_pager_protect(ea, bytes, readonly);
     return mprotect((void*)(uintptr_t)ea, bytes, readonly ? PROT_NONE : PROT_READ | PROT_WRITE) == 0 ? 0 : -1;
 }
 int f360_wt_noaccess(void) { return wt_test(); }
 int f360_wt_release(uint32_t ea, uint32_t bytes)
 {
-    if (!wt_test() || (ea & 0xFFFu) || (bytes & 0xFFFu) || !bytes) return -1;
+    if (!wt_test() || j360_pager_on() || (ea & 0xFFFu) || (bytes & 0xFFFu) || !bytes) return -1;
     void* p = (void*)(uintptr_t)ea;
     if (mprotect(p, bytes, PROT_READ | PROT_WRITE) != 0) return -1;
     memset(p, 0, bytes);   /* the bytes gone, as the console's decommit */

@@ -4,12 +4,9 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
-## PAUSED (2026-12-18)
+## Round 9 (2026-12-29): guest memory packed while nothing uses it
 
-The user paused the project after the seventh console boot. Everything is committed and pushed (2b79ae3 and this note).
-When work resumes, the user may port Journey's PC version instead of this PS3 re-host. In that case this PS3 work moves
-to a branch of its own in the repo, and main starts the PC port. Ask which path before restarting anything below.
-Its logs are kept in work/console/boot7 (default.log, default.prev.log, f360_tail.txt, f360_watch.txt).
+Resumed 2026-12-29: the PS3 re-host continues (the PC version stays an idea). Boot logs: work/console/boot7.
 
 - **Seventh boot** (D5681224): crashed to the dashboard after the logos. Out of memory again, during the title's load.
   - Guest commits at 0x15BA0000 failed with 0xC0000017, then a write there faulted: `[fault] code C0000005 at
@@ -21,25 +18,64 @@ Its logs are kept in work/console/boot7 (default.log, default.prev.log, f360_tai
   - No texture was given back before the crash: no `given back` line at all. The likely cause is eng_wt_release (and
     eng_wt_track) skipping pages the kernel wrote in the last 64 frames: the title's textures had just been read from
     disc, and memory ran out during that load.
-- **On restart:**
-  - Give pages back once that wait has passed, or don't wait for pages that only a file read wrote.
-  - Find what grows the user heap by 25 MB during the title's load.
-  - Recheck the GPU refusals at flip 662.
-- **Deleted to save space** (all regenerable):
-  - In work/: test-host runs, captures, extracted and converted game data (pkg, pkg_fit, stage_fit, convert_test*,
-    root_fit), replay frames and comparisons, XEX copies, the disassembly, and the 360convert release build.
-  - In /opt/journey360-xsdk: the replay captures and frames, build-xsdk, build-linux64, src (re-synced by
-    build_console.sh), prm (promote_jobs.sh scratch) and eboot.dis.
-- **Kept:**
-  - game/ (the .pkg, the .rap and the avatar DLC).
-  - The lifted SPU code: work/spu_elf, and work/spu_jobs with its promotion.
-  - work/elf (EBOOT.elf), the console shader pack (work/shaders/console and spv_shaders), small scripts and logs.
-  - /opt/journey360-xsdk/deps (patched xsdk, vulkan4xenon, glslang-xenon) and the glslang/spvtools builds.
-- **To restart:**
-  - Run 360convert on the .pkg for disc data and rehost.bin.
-  - Rebuild with tools/xsdk/build_console.sh xsdk, and linux64 for the test host.
-  - Rebuild the replay tool with build_replay_vk.sh.
-  - A new capture (run_rehost.sh with RSX_REPLAY_CAPTURE, to flip ~1000) comes before make_console_shaders.sh.
+- **Why it doesn't fit.** By the title the game holds all 101 Wads (145 MB unpacked) and commits ~305 MB of guest memory;
+  the graphics side needs ~100 MB more. A title has 480 MB; after the image (53), stacks (23), graphics (104 pool + ~12),
+  other heap (~21) and unmanaged guest memory (~20), about **246 MB** is left for the guest. A census of the test host
+  there (tools/mem_census.py) found ~55% of the guest's blocks pack away.
+- **The pager** (console/rehost/j360_pager.c, its header says how it works; j360_pack.h the codec): guest memory in 64 KB
+  blocks. A block nothing touched for a while is closed (no access), and if still untouched packed into a store and
+  given back; a touch faults and unpacks it. It works harder as free memory falls (levels 1-4 under 56/36/22 MB, or while
+  a thread waits). Covers the EBOOT's data, the game's heap and RSX local memory. The page release of round 8
+  (J360_TEX_RELEASE) is off while it runs.
+- **On the console** (rehost_xsdk.c): a mapping is open to every thread or to none, so a block's bytes are copied with the
+  other five hardware threads held by priority-16 waiters (4 ms for them to come, 50 ms at most held). Every kernel
+  memory call goes through one lock (mm_enter), taken before a stop. If they can't be held, copies are made without.
+- **Graphics memory in one piece at boot** (rh_gpu_pool_init, 104 MB, less if refused): contiguous memory runs out once
+  64 KB pages come and go. Blocks that don't fit go to the kernel.
+- **Boot self-tests:** 50 stops, the store's address space, then a block of the heap and one of RSX memory closed, packed
+  and back. Failing leaves the packing off (`[pager] off: ...`), which is boot 7's build again.
+- **Off the console:** `J360_PAGER_BUDGET=<MB>` gives the test host that much for managed memory and the store,
+  `J360_PAGER_SCALE=10` slows the pager's clock for qemu, `J360_PAGER_FAIL=<%>` refuses calls.
+- **tools/pager_test** runs the real console sources on a stand-in for the kernel under qemu-ppc, with a budget, refused
+  calls, broken features and six hardware threads. It found: a deadlock with no memory left to pack into (4 MB are now
+  kept for the pager), a file read's buffer closed under the kernel (pins), one missed stop turning the pager off, and
+  pages left closed when a call was refused.
+- **Console log lines:** `[pager]` every 5 s while it works (free MB, level, blocks by state, waits, BAD must be 0, stops
+  held/missed/late), `[mem] graphics memory: used of pool`, and a pager line in each f360_watch.txt record.
+- **Switches** (j360_env.txt beside default.xex): `J360_PAGER=0`, `J360_GPU_POOL_MB=<MB>`, `J360_GPU_FLOOR_MB=<MB>`.
+
+### Checked before staging (2026-12-30): candidate 9B4D9FFC, for the eighth boot
+
+- **Test host at 246 MB** (run153): title load, START at flip 740, the intro to flip 1184. 3,851 blocks packed, 1,524 back,
+  0 waits, 0 BAD, 18.5 MB free at the least. run155 (stick held forward from flip 900) went on past it.
+- **Its frames** (run153 recorded, replayed in Xenos mode, 680 to 1080): the same picture as the run without a memory limit.
+- **tools/pager_test/run.sh**: four runs (roomy, tight, 2% of calls refused, threads that can't be held) with no wrong or lost
+  data. A boot step forced to fail (`one <MB> <refused %> <seconds> <MOCK_BREAK 1-8>`) either has a fallback (2, 4-7) or switches the packing off and boots on (1, 3, 8).
+- **The console XEX in Xenia** (a local, patched build of oktanon/xenia-canary-xsdk 8855e35 on a hidden desktop; scripts in
+  work/xenia, not in the repo): boots, passes the pager's self-tests, loads all 103 level files boot 7 opened, and reaches flip
+  657. ~4,300 blocks packed and ~600 back on the game's own faults, 0 BAD. It then stops on limits of Xenia itself.
+  - Needed there: xsdk's display.c without the interlaced-output patch, `--max_stackpoints=2097152`, `--writable_code_pages`,
+    botw360's guest-fault patch, and a fix to its `stwcx.` with a constant value.
+  - `J360_PAGER_LESS_MB=<MB>` makes the pager act as if that much less were free (Xenia doesn't show commits).
+  - Its free-memory figure never falls, so it says nothing about the budget. The title's first frames never ran there.
+- **Found on the way:** the runtime looked up the console's own network name each time the game asked for its address (1,055
+  times in boot 7's log, on the main thread). The console now answers without a lookup.
+- **Not checked, the console decides:** speed; whether 104 MB of graphics memory comes in one piece (it takes less if
+  not); the pager's timing on the real CPU.
+
+### The boots so far, and what answers each
+
+| Boot | What happened | Cause | Now |
+|---|---|---|---|
+| 1 | crash at start | 8 MB code pool, 8.5 MB needed | 9 MB pool |
+| 2 | black at the title | out of memory | cuts, then the pager |
+| 3 | hard freeze at the title | the SPU print fault, most likely | patched routine |
+| 4 | black after the logos | SPU print handler followed a NULL list for ever | patched routine |
+| 5 | crash after the logos | vector multiplies the Xenon lacks, in guest code | scalar replacements |
+| 6 | black after the logos | out of memory on the title's first frame | the pager |
+| 7 | crash after the logos | out of memory in the title's load | the pager, graphics memory set aside at boot |
+
+Logs to ask for after a test: default.log, f360_tail.txt, f360_watch.txt.
 
 ## Round 8 (2026-12-17): SPU work for the console
 

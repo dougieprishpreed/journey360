@@ -66,6 +66,32 @@ index 6903c4cd..4e9543e9 100644
      a->buttons = 1u << SDL_CONTROLLER_BUTTON_A;
      assert(data_digital2(0) & CROSS_BIT);
      a->buttons = 0;
+diff --git a/libs/network/cellNetCtl.c b/libs/network/cellNetCtl.c
+index 8b002ffe..8dc33497 100644
+--- a/libs/network/cellNetCtl.c
++++ b/libs/network/cellNetCtl.c
+@@ -63,7 +63,11 @@ static NetCtlHandlerSlot s_handlers[CELL_NET_CTL_HANDLER_MAX];
+ /* Try to get the host machine's IP address */
+ static int netctl_get_host_ip(char* buf, size_t buflen)
+ {
+-#ifdef _WIN32
++#ifdef F360_XSDK
++    /* journey360: no lookup of the console's own name. Journey asks for its address over and over on the main thread
++     * and does nothing with it offline; each lookup would wait on the network. */
++    goto fallback;
++#elif defined(_WIN32)
+     WSADATA wsa;
+     char hostname[256];
+     struct addrinfo hints, *res;
+@@ -263,7 +267,7 @@ s32 cellNetCtlGetInfo(s32 code, CellNetCtlInfo* info)
+         return CELL_NET_CTL_ERROR_INVALID_CODE;
+     }
+ 
+-    printf("[cellNetCtl] GetInfo(code=%d) -> OK\n", code);
++    { static int said; if (said < 8) { said++; printf("[cellNetCtl] GetInfo(code=%d) -> OK\n", code); } }   /* journey360: asked every frame */
+     return CELL_OK;
+ }
+ 
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
 index 846f0a71..6c49759e 100644
 --- a/libs/spurs/cellSpurs.c
@@ -2561,7 +2587,7 @@ index 35daebb3..29084bed 100644
  void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
  int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
 diff --git a/runtime/memory/vm.h b/runtime/memory/vm.h
-index 5d211273..5017ff76 100644
+index 5d211273..1b91096d 100644
 --- a/runtime/memory/vm.h
 +++ b/runtime/memory/vm.h
 @@ -52,6 +52,14 @@ extern "C" {
@@ -2588,18 +2614,21 @@ index 5d211273..5017ff76 100644
  #define VM_CB_STACK_REGION  0x00400000u      /* re-hosted callbacks run on the caller's stack; little used */
  #else
  #define VM_CB_STACK_REGION  0x01000000u
-@@ -349,6 +357,10 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
+@@ -349,6 +357,13 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
      if (!VirtualAlloc(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE))
          return CELL_ENOMEM;
  #else
 +#if defined(F360_CONSOLE) && defined(__linux__)
 +    /* journey360: the test host's write tracking (rehost_linux64.c J360_WT_TEST), as the PC's above */
 +    { extern void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes); rsx_wt_unprotect_range(addr, size); }
++    /* journey360: the pager's blocks on the test host (rehost_linux64.c); 1: committed there */
++    { extern int rh_host_commit(uint32_t ea, uint32_t bytes) __attribute__((weak));
++      if (rh_host_commit && rh_host_commit(addr, size)) return CELL_OK; }
 +#endif
      if (vm__mprotect_pages(addr, size, PROT_READ | PROT_WRITE) != 0)
          return CELL_ENOMEM;
  #endif
-@@ -367,6 +379,13 @@ static inline int32_t vm_commit_lazy(uint32_t addr, uint32_t size, int* fresh)
+@@ -367,6 +382,16 @@ static inline int32_t vm_commit_lazy(uint32_t addr, uint32_t size, int* fresh)
  #if defined(F360_XSDK)
      extern int rh_commit_lazy(uint32_t addr, uint32_t size);
      if (VM_READY && rh_commit_lazy(addr, VM_ALIGN_UP(size, VM_PAGE_SIZE)) == 1) { *fresh = 1; return CELL_OK; }
@@ -2608,17 +2637,23 @@ index 5d211273..5017ff76 100644
 +     * second console boot ran out of memory at the title; rehost_main.c [resident]): the same ranges left to come
 +     * zero on first touch (rehost_xsdk.c rh_commit_lazy's test), not touched whole by the caller's memset.
 +     * vm_decommit_lazy gives them back the same way. */
++    { extern int j360_pager_managed(uint32_t ea) __attribute__((weak));   /* the pager's: on first touch, truly */
++      if (VM_READY && size >= 0x100000u && j360_pager_managed && j360_pager_managed(addr) &&
++          j360_pager_managed(addr + size - 1u)) { *fresh = 1; return CELL_OK; } }
 +    if (VM_READY && size >= 0x100000u && addr >= 0x10000000u && addr + VM_ALIGN_UP(size, VM_PAGE_SIZE) <= 0x1D7F0000u &&
 +        vm_commit(addr, size) == CELL_OK) { *fresh = 1; return CELL_OK; }
  #endif
      return vm_commit(addr, size);
  }
-@@ -378,6 +397,10 @@ static inline void vm_decommit_lazy(uint32_t addr, uint32_t size)
+@@ -378,6 +403,13 @@ static inline void vm_decommit_lazy(uint32_t addr, uint32_t size)
  #if defined(F360_XSDK)
      extern void rh_decommit_lazy(uint32_t addr, uint32_t size);
      rh_decommit_lazy(addr, VM_ALIGN_UP(size, VM_PAGE_SIZE));
 +#elif defined(F360_CONSOLE) && defined(__linux__)
 +    size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
++    { extern int j360_pager_managed(uint32_t ea) __attribute__((weak));
++      extern void j360_pager_free(uint32_t ea, uint32_t bytes) __attribute__((weak));
++      if (j360_pager_managed && j360_pager_managed(addr)) { j360_pager_free(addr, size); return; } }
 +    if (VM_READY && size >= 0x100000u && addr >= 0x10000000u && addr + size <= 0x1D7F0000u)
 +        (void)madvise(vm_base + addr, size, MADV_DONTNEED);   /* zero and not resident again, as a decommit */
  #else
@@ -3163,10 +3198,27 @@ index 10a9f119..485c08fa 100644
      if (!g_spu_coh_bits)
          g_spu_coh_bits = s_coh_bitmap;
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 6d1815d0..9aa17bc2 100644
+index 6d1815d0..6985ab34 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
-@@ -180,6 +180,78 @@ static inline int mfc_is_fence(uint32_t cmd)
+@@ -65,6 +65,16 @@ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
+       uint32_t pg[2] = { e >> 16, last >> 16 };
+       for (int i = 0; i < (pg[0] == pg[1] ? 1 : 2); i++) {
+           if ((g_vm_page_bitmap[pg[i] >> 3] >> (pg[i] & 7)) & 1) continue;
++#if defined(F360_CONSOLE) && !defined(_WIN32)
++          /* journey360: guest memory the console's pager looks after (console/rehost/j360_pager.c): a block it has
++           * packed or closed is there, and the transfer's own access brings it back; one never touched is committed
++           * by that access too. The kernel's answer for either would refuse the transfer. */
++          { extern int j360_pager_present(uint32_t ea) __attribute__((weak));
++            if (j360_pager_present && j360_pager_present(pg[i] << 16) >= 0) {
++                g_vm_page_bitmap[pg[i] >> 3] |= (uint8_t)(1u << (pg[i] & 7));
++                continue;
++            } }
++#endif
+           MEMORY_BASIC_INFORMATION mbi;
+           uint8_t* p = vm_base + ((uintptr_t)pg[i] << 16);
+           if (VirtualQuery(p, &mbi, sizeof mbi) == 0) return 0;
+@@ -180,6 +190,78 @@ static inline int mfc_is_fence(uint32_t cmd)
   * Execute a single DMA transfer between local store and main memory.
   * Returns 0 on success, -1 on error.
   */
@@ -3245,7 +3297,7 @@ index 6d1815d0..9aa17bc2 100644
  static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                     uint32_t size, uint32_t cmd)
  {
-@@ -253,6 +325,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -253,6 +335,16 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                  fprintf(stderr, "[dma-range] %.0f B/s put, %.0f B/s get\n",
                          s_put * 1000.0 / (now - s_t0), s_get * 1000.0 / (now - s_t0));
                  s_put = s_get = 0; s_t0 = now; } } } }
@@ -3262,7 +3314,7 @@ index 6d1815d0..9aa17bc2 100644
      /* Malformed transfers are REJECTED, as the hardware MFC does. The rules
       * are the ones the SDK's own dma.h asserts: a non-zero size, at most
       * 16 KB, a multiple of 16 once >= 16 bytes, and LSA/EA sharing 16-byte
-@@ -610,6 +692,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -610,6 +702,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
            } }
          /* GET: main memory -> local store */
          memcpy(ls_ptr, ea_ptr, size);
@@ -3270,7 +3322,7 @@ index 6d1815d0..9aa17bc2 100644
          /* SPU_STACKEA_WATCH (b): scan the just-loaded payload for a 0xD00Cxxxx
           * dword = the completion-word EA arriving in a job buffer. */
          { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;
-@@ -693,17 +776,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -693,17 +786,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
              extern void spu_lockline_unlock(void);
              extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
              spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
@@ -3289,7 +3341,7 @@ index 6d1815d0..9aa17bc2 100644
              { extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);   /* forever360 (hw56) */
                if (g_spu_put_pre_hook) g_spu_put_pre_hook((uint32_t)ea, size); }
              uint32_t a0 = (uint32_t)ea & ~127u;
-@@ -1082,6 +1155,7 @@ static inline void mfc_lean_get_copy(spu_context* spu, uint32_t lsa, uint32_t ea
+@@ -1082,6 +1165,7 @@ static inline void mfc_lean_get_copy(spu_context* spu, uint32_t lsa, uint32_t ea
  {
      uint8_t* const ls_ptr = &spu->ls[lsa];
      memcpy(ls_ptr, vm_base + ea, size);
@@ -3297,7 +3349,7 @@ index 6d1815d0..9aa17bc2 100644
      spu_overlay_note_get(spu, ea, ls_ptr, size);
  }
  static inline void mfc_defer_flush(spu_context* spu)
-@@ -1098,6 +1172,7 @@ static inline int mfc_lean_put(spu_context* spu, uint32_t lsa, uint32_t ea, uint
+@@ -1098,6 +1182,7 @@ static inline int mfc_lean_put(spu_context* spu, uint32_t lsa, uint32_t ea, uint
          if (spu_coh_is_reserved(a)) return 0;
          if (a == a1) break;
      }
@@ -3305,7 +3357,7 @@ index 6d1815d0..9aa17bc2 100644
      { extern void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size);   /* forever360 (hw56) */
        if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, size); }
      memcpy(vm_base + ea, &spu->ls[lsa], size);
-@@ -1128,6 +1203,8 @@ static inline int mfc_lean_cmd(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+@@ -1128,6 +1213,8 @@ static inline int mfc_lean_cmd(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
          mfc->tag_completed |= bit;
          return 1;
      }
@@ -3314,7 +3366,7 @@ index 6d1815d0..9aa17bc2 100644
      if (spu->dma_npend) mfc_defer_flush(spu);   /* the held GETs land first, in their order */
      if (kind == 1u) mfc_lean_get_copy(spu, lsa, ea, size);
      else if (!mfc_lean_put(spu, lsa, ea, size)) return 0;
-@@ -1456,7 +1533,13 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+@@ -1456,7 +1543,13 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
       * the repeats have also lasted SPU_DMA_REPEAT_SECS (default 30) of wall
       * time. Below that, back off 1 ms per repeat rather than spinning. */
      /* One thread-local object: every Darwin TLV access is a call, and this

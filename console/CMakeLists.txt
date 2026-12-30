@@ -233,7 +233,7 @@ if(F360_PLATFORM STREQUAL "linux64")
 else()
     set(F360_PLATFORM_SOURCES platform/rehost_xsdk.c platform/f360_watch.c rehost/rehost_xsdk.S)
 endif()
-add_executable(f360 rehost/rehost_main.c rehost/rehost.c rehost/rehost_glue.c rehost/j360_hle.c ${F360_PLATFORM_SOURCES}
+add_executable(f360 rehost/rehost_main.c rehost/rehost.c rehost/rehost_glue.c rehost/j360_hle.c rehost/j360_pager.c ${F360_PLATFORM_SOURCES}
     ${F360_SCAFFOLD_REUSED} "${F360_HLE_NIDS}" ${F360_SPU_SOURCES})
 target_include_directories(f360 PRIVATE "${F360_WORK}/rehost" rehost)
 if(F360_PLATFORM STREQUAL "linux64")

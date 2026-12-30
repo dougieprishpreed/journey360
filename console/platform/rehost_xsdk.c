@@ -4,6 +4,7 @@
  * xsdk's heap takes the address space) and committed as the runtime allocates them (rh_commit, through vm_commit):
  * the console has no fault handler, so nothing may touch a page before it is committed. The heap's own reservation
  * is capped (xsdk_heap_reserve_limit) so both fit the title's 767 MB of address space. */
+#include "j360_pager.h"
 #include "rehost.h"
 
 #include <pthread.h>
@@ -63,6 +64,8 @@ static NTSTATUS s_rsx_status[2];
  * (commit_chunk's demand chunk already is; rh_commit rounds out; rh_decommit_lazy rounds in). A self-test first, on
  * memory of its own; failing it, or a range's large reservation, leaves 4 KB pages as before. RSX local memory stays in
  * 4 KB pages: write tracking protects it a page at a time. */
+static void rh_pager_init(void);
+static void rh_gpu_pool_init(void);
 static int s_large_test = -1;           /* -1 not run, 0 failed, 1 passed */
 static uint8_t s_large[N_RANGES];
 static int rh_large_wanted(uint32_t addr) { return addr == 0x00070000u || addr == 0x10000000u; }
@@ -158,6 +161,277 @@ void rh_memory_init(void)
                    ok ? "passed" : "FAILED", (unsigned)(g_f360_demand_commits - before), (unsigned)got0, (unsigned)got1,
                    s_lazy ? "the game's heap and the RSX spans take pages as they're touched"
                           : "everything committed up front, as before");
+    rh_pager_init();
+    rh_gpu_pool_init();
+}
+
+/* ---- journey360 (2026-12-29): the pager's operations (rehost/j360_pager.c) ------------------------------------------
+ * A block's bytes have to be copied out, or put back, with no other thread able to touch it meanwhile, and the kernel
+ * gives one mapping of a page, open to every thread or to none. So the copy is made with the other five hardware
+ * threads held: one waiter on each, at the highest priority a title's thread has, woken by its event and spinning until
+ * the copy (~40 us for 64 KB) is done. Whatever ran there is preempted, at whatever it was doing, and goes on after.
+ * A waiter lets go by itself after 50 ms: a kernel call made with the others held can't then wait for ever on a lock
+ * one of them has. A copy out during which that happened is thrown away; one back in is counted (`late`). */
+enum { WORLD_WAIT = 4 * 49875, WORLD_HOLD = 50 * 49875 };   /* timebase ticks: 4 ms for them to come, 50 ms held */
+static HANDLE s_world_ev[6];
+static volatile uint32_t s_world_here[6], s_world_hold, s_world_broken;
+static uint32_t s_world_seq;
+static volatile int s_world_lock;
+static int s_world_prev, s_world_raise = 1;
+/* The others can't be held (rh_pager_init's trial, or no threads or events for it): copies are made all the same, with this
+ * thread raised. Another thread would have to touch, in those ~50 us, a block nothing had touched for seconds (or one two
+ * threads want back at once) for that to do harm; without packing the title is certain to run out of memory. */
+static int s_world_unheld;
+/* Every kernel memory call this title makes (the pager's, the C heap's big blocks, graphics memory) is made holding this,
+ * and a stop takes it first: so no thread is held inside one of those calls, and the calls made during the stop can't
+ * have to wait for it. (botw360's pager, run on the console 2026-12-18, let its threads finish their kernel calls by
+ * suspending them instead; two of its stops hung for a second.) Never taken while holding a block's bytes open. */
+static volatile int s_mm_lock;
+static void mm_enter(void) { unsigned n = 0; while (__atomic_exchange_n(&s_mm_lock, 1, __ATOMIC_ACQUIRE)) if (++n > 100) { (void)xsdk_thread_sleep(1); n = 0; } }
+static void mm_leave(void) { __atomic_store_n(&s_mm_lock, 0, __ATOMIC_RELEASE); }
+static uint32_t s_world_t0, s_world_n, s_world_max, s_world_miss, s_world_late;
+static uint64_t s_world_all;
+static uint32_t world_waiter(void* c)
+{
+    const uint32_t me = (uint32_t)(uintptr_t)c;
+    (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 16, NULL);
+    for (;;) {
+        if (!NT_SUCCESS(NtWaitForSingleObjectEx(s_world_ev[me], USER_MODE, 0, NULL))) { (void)xsdk_thread_sleep(100); continue; }
+        const uint32_t q = __atomic_load_n(&s_world_hold, __ATOMIC_ACQUIRE);
+        if (!q) continue;
+        __asm__ volatile("sync" ::: "memory");
+        __atomic_store_n(&s_world_here[me], q, __ATOMIC_RELEASE);
+        const uint32_t t0 = rh_tb();
+        while (__atomic_load_n(&s_world_hold, __ATOMIC_ACQUIRE) == q)
+            if (rh_tb() - t0 > WORLD_HOLD) { s_world_broken = q; break; }
+    }
+    return 0;
+}
+static int world_start(void)
+{
+    for (uint32_t i = 0; i < 6; i++) {
+        HANDLE h = 0;
+        if (!NT_SUCCESS(NtCreateEvent(&s_world_ev[i], NULL, 1, 0))) return -1;   /* 1: one waiter let through a set */
+        if (!NT_SUCCESS(xsdk_thread_create_on(&h, 16u << 10, world_waiter, (void*)(uintptr_t)i, i))) return -1;
+        (void)NtClose(h);
+    }
+    return 0;
+}
+static int world_stop(void)
+{
+    unsigned n = 0;
+    while (__atomic_exchange_n(&s_world_lock, 1, __ATOMIC_ACQUIRE)) if (++n > 100) { (void)xsdk_thread_sleep(1); n = 0; }
+    mm_enter();
+    int32_t prev = 0;
+    if (s_world_raise) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 16, &prev);
+    s_world_prev = prev;
+    const uint32_t me = xsdk_thread_hardware_thread();
+    if (!++s_world_seq) s_world_seq = 1;
+    const uint32_t q = s_world_seq;
+    s_world_t0 = rh_tb();
+    if (s_world_unheld) return 0;
+    __atomic_store_n(&s_world_hold, q, __ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < 6; i++) if (i != me) (void)NtSetEvent(s_world_ev[i], NULL);
+    for (;;) {
+        unsigned here = 0;
+        for (uint32_t i = 0; i < 6; i++) here += i != me && __atomic_load_n(&s_world_here[i], __ATOMIC_ACQUIRE) == q;
+        if (here == 5) { __asm__ volatile("sync" ::: "memory"); return 0; }
+        if (rh_tb() - s_world_t0 > WORLD_WAIT) { s_world_miss++; return -1; }
+    }
+}
+/* 0 when the others were held to the end. Called whatever world_stop said. */
+static int world_go(void)
+{
+    __asm__ volatile("sync" ::: "memory");
+    const int broken = s_world_broken == s_world_seq;
+    __atomic_store_n(&s_world_hold, 0, __ATOMIC_SEQ_CST);
+    const uint32_t t = rh_tb() - s_world_t0;
+    s_world_n++;
+    s_world_all += t;
+    if (t > s_world_max) s_world_max = t;
+    const int prev = s_world_prev;
+    mm_leave();
+    __atomic_store_n(&s_world_lock, 0, __ATOMIC_RELEASE);
+    if (s_world_raise) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, prev, NULL);
+    return broken ? -1 : 0;
+}
+
+static int pgr_commit(uint32_t ea)
+{
+    void* base = (void*)(uintptr_t)ea;
+    uint32_t size = 0x10000u;
+    return NT_SUCCESS(NtAllocateVirtualMemory(&base, &size, MEM_COMMIT | (rh_large_at(ea) ? MEM_LARGE_PAGES : 0u),
+                                              PAGE_READWRITE, 0)) ? 0 : -1;
+}
+static int pgr_prot(uint32_t ea, uint32_t bytes, int noaccess)
+{
+    if (rh_large_at(ea) && bytes != 0x10000u) return -1;
+    void* base = (void*)(uintptr_t)ea;
+    uint32_t size = bytes, old = 0;
+    return NT_SUCCESS(NtProtectVirtualMemory(&base, &size, noaccess ? PAGE_NOACCESS : PAGE_READWRITE, &old, 0)) ? 0 : -1;
+}
+static int pgr_runs(uint32_t ea, uint32_t pages, int noaccess)   /* each run of set pages */
+{
+    int r = 0;
+    for (uint32_t p = 0; p < 16; ) {
+        if (!((pages >> p) & 1)) { p++; continue; }
+        uint32_t q = p;
+        while (q < 16 && ((pages >> q) & 1)) q++;
+        r |= pgr_prot(ea + (p << 12), (q - p) << 12, noaccess);
+        p = q;
+    }
+    return r;
+}
+int pgr_op_commit(uint32_t ea) { mm_enter(); const int r = pgr_commit(ea); mm_leave(); return r; }
+int pgr_op_protect(uint32_t ea, uint32_t bytes, int noaccess) { mm_enter(); const int r = pgr_prot(ea, bytes, noaccess); mm_leave(); return r; }
+int pgr_op_close(uint32_t ea) { return pgr_op_protect(ea, 0x10000u, 1); }
+int pgr_op_open(uint32_t ea, uint32_t closed) { mm_enter(); const int r = pgr_runs(ea, ~closed & 0xFFFFu, 0); mm_leave(); return r; }
+int pgr_op_take(uint32_t ea, void* to)
+{
+    int r = world_stop();
+    if (r == 0 && (r = pgr_prot(ea, 0x10000u, 0)) == 0) {
+        memcpy(to, (const void*)(uintptr_t)ea, 0x10000u);
+        r = pgr_prot(ea, 0x10000u, 1);
+    }
+    return world_go() | r;
+}
+int pgr_op_drop(uint32_t ea)
+{
+    void* base = (void*)(uintptr_t)ea;
+    uint32_t size = 0x10000u;
+    mm_enter();
+    const int r = NT_SUCCESS(NtFreeVirtualMemory(&base, &size, MEM_DECOMMIT, 0)) ? 0 : -1;
+    mm_leave();
+    return r;
+}
+int pgr_op_fill(uint32_t ea, const void* from, uint32_t closed)
+{
+    if (!from && !closed) return pgr_op_commit(ea);
+    int held = world_stop();
+    for (unsigned k = 0; held != 0 && k < 100; k++) { (void)world_go(); (void)xsdk_thread_sleep(1); held = world_stop(); }
+    const int r = pgr_commit(ea);
+    if (r == 0) {
+        if (from) memcpy((void*)(uintptr_t)ea, from, 0x10000u);
+        if (closed) (void)pgr_runs(ea, closed, 1);
+    }
+    if ((world_go() != 0 || held != 0) && r == 0) s_world_late++;
+    return r;
+}
+static uint32_t s_pgr_store;
+uint8_t* pgr_op_store(uint32_t bytes)
+{
+    void* base = NULL;
+    uint32_t size = bytes;
+    const NTSTATUS st = NtAllocateVirtualMemory(&base, &size, MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE, 0);
+    xsdk_log_write("[pager] %u MB of address space for packed blocks: 0x%08X at %p", (unsigned)(bytes >> 20), (unsigned)st, base);
+    if (!NT_SUCCESS(st)) return NULL;
+    s_pgr_store = (uint32_t)(uintptr_t)base;
+    return (uint8_t*)base;
+}
+int pgr_op_store_commit(uint32_t off, int on)
+{
+    void* base = (void*)(uintptr_t)(s_pgr_store + off);
+    uint32_t size = 0x10000u;
+    mm_enter();
+    const int r = NT_SUCCESS(on ? NtAllocateVirtualMemory(&base, &size, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE, 0)
+                                : NtFreeVirtualMemory(&base, &size, MEM_DECOMMIT, 0)) ? 0 : -1;
+    mm_leave();
+    return r;
+}
+uint32_t pgr_op_free_mb(void)
+{
+    MM_QUERY_STATISTICS_RESULT mm = { .size = sizeof mm };
+    mm_enter();
+    const NTSTATUS st = MmQueryStatistics(&mm);
+    mm_leave();
+    if (!NT_SUCCESS(st)) return ~0u;
+    /* J360_PAGER_LESS_MB: as if that much less were free (Xenia has far more than a console by the title) */
+    static int less = -1;
+    if (less < 0) { const char* e = getenv("J360_PAGER_LESS_MB"); less = e && *e ? atoi(e) : 0; if (less < 0) less = 0; }
+    const uint32_t mb = mm.title.available_pages / 256u;
+    return mb > (uint32_t)less ? mb - (uint32_t)less : 0;
+}
+uint32_t pgr_op_ms(void)
+{
+    uint32_t hi, lo, again;
+    do __asm__ volatile("mftbu %0\n\tmftb %1\n\tmftbu %2" : "=r"(hi), "=r"(lo), "=r"(again)); while (hi != again);
+    return (uint32_t)(((uint64_t)hi << 32 | lo) / 49875u);
+}
+void pgr_op_sleep(unsigned ms) { (void)xsdk_thread_sleep(ms); }
+void pgr_op_log(const char* line) { xsdk_log_write("%s", line); }
+void pgr_op_thread(void)
+{
+    (void)xsdk_thread_move(5);
+    (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 4, NULL);
+}
+unsigned pgr_op_stats(char* to, unsigned bytes)
+{
+    const uint32_t n = s_world_n ? s_world_n : 1;
+    return (unsigned)snprintf(to, bytes, "; held %u times, %.0f us each, %.0f at most, %u missed, %u late",
+                              (unsigned)s_world_n, (double)(s_world_all / n) / 49.875, (double)s_world_max / 49.875,
+                              (unsigned)s_world_miss, (unsigned)s_world_late);
+}
+/* f360_watch.c's line: the pager, and whether a stop or a kernel memory call is under way (no lock taken, no kernel call) */
+void rh_pager_watch(char* to, unsigned bytes);
+void rh_pager_watch(char* to, unsigned bytes)
+{
+    const unsigned n = j360_pager_watch(to, bytes);
+    snprintf(to + n, bytes - n, "; stops %u hold %u (here %u %u %u %u %u %u) missed %u late %u, locks %d %d", (unsigned)s_world_seq,
+             (unsigned)s_world_hold, (unsigned)s_world_here[0], (unsigned)s_world_here[1], (unsigned)s_world_here[2],
+             (unsigned)s_world_here[3], (unsigned)s_world_here[4], (unsigned)s_world_here[5], (unsigned)s_world_miss,
+             (unsigned)s_world_late, s_world_lock, s_mm_lock);
+}
+/* The managed ranges, once memory on first touch passed; and the whole round trip checked on the game heap's first
+ * block, then on one of RSX local memory's (4 KB pages): closed and touched, packed and touched, its bytes compared.
+ * Failing leaves the packing off. */
+static void rh_pager_init(void)
+{
+    if (!s_lazy) { xsdk_log_write("[pager] off: memory on first touch isn't there"); return; }
+    j360_pager_range(0x00070000u, 0x01000000u, 1);
+    j360_pager_range(0x10000000u, RH_SELFTEST_PAGE, 0);
+    j360_pager_range(RSX_LOCAL, RSX_LOCAL + 0x0F900000u, 0);
+    const char* const e = getenv("J360_PAGER");
+    if (e && *e == '0') { (void)j360_pager_start(); return; }
+    if (world_start() != 0) { s_world_unheld = 1; xsdk_log_write("[pager] the waiting threads or their events failed"); }
+    (void)xsdk_thread_sleep(5);
+    {   /* a stop raises its thread's priority and puts back what the kernel said it was: that must read back the same */
+        int32_t was = 99, back = 99, again = 99;
+        (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 16, &was);
+        (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, was, NULL);
+        (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 16, &back);
+        (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, back, &again);
+        s_world_raise = was == back && was >= -16 && was < 16;
+        if (!s_world_raise) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 0, NULL);
+        unsigned held = 0;   /* a stop that missed is only made again: half of them right in one round is enough */
+        for (unsigned round = 0; round < 6 && held < 90; round++) {
+            if (round) (void)xsdk_thread_sleep(50);
+            unsigned h = 0;
+            for (unsigned k = 0; k < 50; k++) { h += world_stop() == 0; h += world_go() == 0; }
+            if (h > held) held = h;
+        }
+        char s[160];
+        (void)pgr_op_stats(s, sizeof s);
+        xsdk_log_write("[pager] this thread's priority %d, then %d (raised it read %d): %s; 50 stops: %u of 100 steps right at best%s",
+                       (int)was, (int)back, (int)again, s_world_raise ? "raised for a stop" : "NOT raised for a stop", held, s);
+        if (held < 75) s_world_unheld = 1;   /* a stop missed still counts one step of its two */
+        if (s_world_unheld) xsdk_log_write("[pager] the other hardware threads can't be held: copies made without"); }
+    if (j360_pager_store() != 0) return;
+    static const uint32_t at[2] = { 0x10000000u, RSX_LOCAL };
+    int ok = 1;
+    for (unsigned k = 0; k < 2; k++) {
+        volatile uint32_t* const w = (volatile uint32_t*)(uintptr_t)at[k];
+        for (uint32_t i = 0; i < 0x4000u; i++) w[i] = i * 2654435761u >> (i & 1 ? 24 : 12);
+        const int r = j360_pager_check(at[k]);
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < 0x4000u; i++) bad += w[i] != i * 2654435761u >> (i & 1 ? 24 : 12);
+        char s[160];
+        (void)pgr_op_stats(s, sizeof s);
+        xsdk_log_write("[pager] self-test, a block at 0x%08X closed, packed and back: %s (%d, %u words wrong)%s",
+                       (unsigned)at[k], r == 0 && !bad ? "passed" : "FAILED", r, (unsigned)bad, s);
+        ok &= r == 0 && !bad;
+        j360_pager_free(at[k], 0x10000u);   /* zero again for the game */
+    }
+    if (ok) (void)j360_pager_start(); else xsdk_log_write("[pager] off: its self-test failed");
 }
 
 /* vm.h vm_commit_lazy: 1 when the range is left to first touch (its pages come zero), else commits it (0, or -1). */
@@ -175,6 +449,7 @@ void rh_decommit_lazy(uint32_t addr, uint32_t size)
 {
     {   extern void rsx_wt_forget(uint32_t ea, uint32_t bytes);   /* hw42 */
         rsx_wt_forget(addr, size); }
+    if (size && j360_pager_managed(addr) && j360_pager_managed(addr + size - 1u)) { j360_pager_free(addr, size); return; }
     if (!s_lazy || addr < 0x10000000u || addr + size > RH_SELFTEST_PAGE) return;
     void* base = (void*)(uintptr_t)addr;
     uint32_t bytes = size;
@@ -208,11 +483,13 @@ void xsdk_file_buffer_hook(const void* buffer, size_t length_bytes)
     /* hw43: pages the draw engine's write tracking made read-only, writable first: the kernel's write into one fails the
      * read rather than faulting (as into a reserved page). sys_fs and cellFs commit theirs (vm_commit does this too);
      * the movie headers, save data, fonts and image decoders read through newlib straight into guest memory. */
+    j360_pager_pin(a, end - a);   /* journey360: not closed or packed from here on, while the kernel has it */
     {   extern void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes);
         rsx_wt_unprotect_range(a, end - a); }
     for (uint32_t p = a & ~0xFFFu; p < end; p += 0x1000u) {
         if (p >= heap_lo && p < heap_hi) { p = heap_hi - 0x1000u; continue; }
-        (void)*(volatile const uint8_t*)(uintptr_t)p;
+        static volatile uint8_t seen;
+        seen = *(volatile const uint8_t*)(uintptr_t)p;   /* used: Xenia drops a load nothing uses */
     }
 }
 
@@ -254,7 +531,10 @@ void rh_guest_commit_report(void)
         uint64_t got = 0;
         for (uint32_t a = lo; a < hi && queries < 8192u; queries++) {
             MEMORY_BASIC_INFORMATION mbi;
-            if (!NT_SUCCESS(NtQueryVirtualMemory(a, &mbi, 0)) || !mbi.region_size) break;
+            mm_enter();
+            const NTSTATUS sq = NtQueryVirtualMemory(a, &mbi, 0);
+            mm_leave();
+            if (!NT_SUCCESS(sq) || !mbi.region_size) break;
             const uint32_t end = mbi.base_address + mbi.region_size;
             if (end <= a) break;
             if (mbi.state == MEM_COMMIT) got += (uint64_t)((end < hi ? end : hi) - a);
@@ -276,6 +556,7 @@ static volatile int s_wt_na;
 int f360_wt_noaccess(void) { return s_wt_na; }
 int f360_wt_protect(uint32_t ea, uint32_t bytes, int readonly)
 {
+    if (s_wt_na && j360_pager_managed(ea)) return j360_pager_protect(ea, bytes, readonly);   /* journey360 */
     void* base = (void*)(uintptr_t)ea;
     uint32_t size = bytes, old = 0;
     const NTSTATUS st = NtProtectVirtualMemory(&base, &size,
@@ -474,15 +755,17 @@ int f360_wt_init(uint32_t* lo, uint32_t* hi)
     /* hw47: hw45's console passed the inaccessible page alone (a fault in 36 us), so tracking takes it when read-only
      * fails: RSX local memory only (textures, vertex arrays, programs; the PS3's Cell reads it very slowly, so the game
      * hardly reads it, and no kernel call takes a buffer from it), each read before it is protected (rsx_draw_engine.c) */
-    if (!ok && na) {
+    /* journey360: with the pager on, always this one (Xenia's read-only pages do fault; the pager tracks only closed ones) */
+    if (na && (!ok || j360_pager_on())) {
         s_wt_na = 1;
-        xsdk_log_write("[wt] self-test: read-only pages FAILED, inaccessible pages passed -> write tracking on, by "
-                       "inaccessible pages, over RSX local memory 0x%08X-0x%08X", (unsigned)RSX_LOCAL,
+        xsdk_log_write("[wt] self-test: read-only pages %s, inaccessible pages passed -> write tracking on, by "
+                       "inaccessible pages, over RSX local memory 0x%08X-0x%08X", ok ? "passed" : "FAILED", (unsigned)RSX_LOCAL,
                        (unsigned)(RSX_LOCAL + 0x0DA00000u));
         *lo = RSX_LOCAL;
         *hi = RSX_LOCAL + 0x0DA00000u;   /* k_rsx_spans' end */
         {   const char* e = getenv("J360_TEX_RELEASE");
-            s_rel_ok = !(e && e[0] == '0') && wt_release_test(); }
+            /* journey360 (2026-12-29): the pager packs those pages instead, and gives their bytes back when read */
+            s_rel_ok = !(e && e[0] == '0') && !j360_pager_on() && wt_release_test(); }
         return 0;
     }
     xsdk_log_write("[wt] self-test %s -> write tracking %s", ok ? "passed" : "FAILED", ok ? "on" : "off");
@@ -496,6 +779,12 @@ int rh_commit(uint32_t addr, uint32_t size)
 {
     {   extern void rsx_wt_unprotect_range(uint32_t ea, uint32_t bytes);   /* hw42: the kernel may write it next */
         rsx_wt_unprotect_range(addr, size); }
+    if (size && j360_pager_managed(addr) && j360_pager_managed(addr + size - 1u)) {   /* journey360: j360_pager.c's */
+        if (j360_pager_commit(addr, size) == 0) return 0;
+        static int m = 0;
+        if (m++ < 16) xsdk_log_write("[rehost] commit 0x%08X +0x%X: no memory (the pager's)", addr, size);
+        return -1;
+    }
     const int large = rh_large_at(addr);   /* hw53: whole 64 KB pages there */
     const uint32_t gran = large ? 0xFFFFu : 0xFFFu;
     void* base = (void*)(uintptr_t)(addr & ~gran);
@@ -557,7 +846,14 @@ NTSTATUS __wrap_xsdk_thread_create_on(HANDLE* thread, uint32_t stack_bytes, Xsdk
 void* __real___xsdk_heap_map(size_t size_bytes);
 void* __wrap___xsdk_heap_map(size_t size_bytes)
 {
+    mm_enter();
     void* p = __real___xsdk_heap_map(size_bytes);
+    mm_leave();
+    if (!p && j360_pager_on() && j360_pager_room((uint32_t)(size_bytes >> 20) + 4u, 4000)) {
+        mm_enter();
+        p = __real___xsdk_heap_map(size_bytes);
+        mm_leave();
+    }
     static volatile uint32_t n, total_kb;
     if (size_bytes >= (256u << 10)) {
         const uint32_t kb = __atomic_add_fetch(&total_kb, (uint32_t)(size_bytes >> 10), __ATOMIC_RELAXED);
@@ -600,7 +896,7 @@ static uint32_t gpu_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC,
 static unsigned gpu_floor_mb(void)
 {
     static int floor_mb = -1;
-    if (floor_mb < 0) { const char* e = getenv("J360_GPU_FLOOR_MB"); floor_mb = e && *e ? atoi(e) : 24; }
+    if (floor_mb < 0) { const char* e = getenv("J360_GPU_FLOOR_MB"); floor_mb = e && *e ? atoi(e) : 16; }
     return (unsigned)floor_mb;
 }
 static __attribute__((noinline)) void gpu_callers(uint32_t lr[6])
@@ -615,14 +911,86 @@ static __attribute__((noinline)) void gpu_callers(uint32_t lr[6])
 }
 volatile uint32_t* __real_xsdk_gpu_alloc(uint32_t size_bytes);
 void __real_xsdk_gpu_free(volatile uint32_t* memory);
+/* journey360 (2026-12-29): the GPU's memory had in one piece at boot. A block has to be physically contiguous, and with
+ * the guest's 64 KB pages coming and going (rehost/j360_pager.c) the free memory left between them is not. Blocks are
+ * whole 64 KB units, the big ones from the bottom and the small ones from the top; one that doesn't fit goes to the
+ * kernel as before. J360_GPU_POOL_MB (104; 0: none): the title's images are ~67 MB on
+ * the console (replay rm2), its rings, buffers and swapchain ~28 (the seventh boot's log), and each block is rounded up. */
+enum { GP_UNITS = 4096 };
+static volatile uint32_t* s_gp;
+static uint32_t s_gp_n, s_gp_used, s_gp_peak, s_gp_over;
+static uint16_t s_gp_len[GP_UNITS];      /* a block's units, at its first */
+static uint8_t s_gp_in[GP_UNITS];
+static volatile int s_gp_lock;
+static void gp_lock(void) { unsigned n = 0; while (__atomic_exchange_n(&s_gp_lock, 1, __ATOMIC_ACQUIRE)) if (++n > 100) { (void)xsdk_thread_sleep(1); n = 0; } }
+static void rh_gpu_pool_init(void)
+{
+    const char* const e = getenv("J360_GPU_POOL_MB");
+    for (uint32_t mb = e && *e ? (uint32_t)atoi(e) : 104u; mb >= 32u && !s_gp; mb -= 8u) {
+        if (mb * 16u > GP_UNITS) mb = GP_UNITS / 16u;
+        s_gp = __real_xsdk_gpu_alloc(mb << 20);
+        s_gp_n = s_gp ? mb * 16u : 0;
+    }
+    xsdk_log_write("[mem] graphics memory: %u MB in one piece at %p", (unsigned)(s_gp_n / 16u), (void*)s_gp);
+}
+static volatile uint32_t* gp_alloc(uint32_t size_bytes)
+{
+    const uint32_t n = (size_bytes + 0xFFFFu) >> 16;
+    if (!s_gp || !n || n > s_gp_n) return NULL;
+    const int up = n >= 8u;
+    uint32_t run = 0, got = ~0u;
+    gp_lock();
+    for (uint32_t k = 0; k < s_gp_n; k++) {
+        const uint32_t u = up ? k : s_gp_n - 1u - k;
+        if (s_gp_in[u]) { run = 0; continue; }
+        if (++run == n) { got = up ? u + 1u - n : u; break; }
+    }
+    if (got != ~0u) {
+        memset(s_gp_in + got, 1, n);
+        s_gp_len[got] = (uint16_t)n;
+        s_gp_used += n;
+        if (s_gp_used > s_gp_peak) s_gp_peak = s_gp_used;
+    } else s_gp_over++;
+    __atomic_store_n(&s_gp_lock, 0, __ATOMIC_RELEASE);
+    if (got == ~0u) return NULL;
+    volatile uint64_t* w = (volatile uint64_t*)(uintptr_t)((uint32_t)(uintptr_t)s_gp + (got << 16));
+    for (uint32_t i = 0; i < n * 8192u; i++) w[i] = 0;   /* write-combined: no dcbz (memset's) */
+    return (volatile uint32_t*)w;
+}
+static int gp_free(volatile uint32_t* p)
+{
+    const uint32_t off = (uint32_t)(uintptr_t)p - (uint32_t)(uintptr_t)s_gp;
+    if (!s_gp || off >= s_gp_n << 16) return 0;
+    const uint32_t u = off >> 16;
+    gp_lock();
+    const uint32_t n = s_gp_len[u];
+    if (n) { memset(s_gp_in + u, 0, n); s_gp_len[u] = 0; s_gp_used -= n; }
+    __atomic_store_n(&s_gp_lock, 0, __ATOMIC_RELEASE);
+    if (!n) xsdk_log_write("[mem] graphics memory: %p freed, no block of its own", (void*)p);
+    return 1;
+}
+unsigned rh_gpu_pool_free_mb(void) { return (s_gp_n - s_gp_used) / 16u; }
+void rh_gpu_pool_report(void)
+{
+    uint32_t best = 0, run = 0;
+    for (uint32_t u = 0; u < s_gp_n; u++) { run = s_gp_in[u] ? 0 : run + 1u; if (run > best) best = run; }
+    xsdk_log_write("[mem] graphics memory: %.1f of %u MB used (%.1f at most), the largest gap %.1f MB, %u blocks sent on to "
+                   "the kernel", s_gp_used / 16.0, (unsigned)(s_gp_n / 16u), s_gp_peak / 16.0, best / 16.0, (unsigned)s_gp_over);
+}
 volatile uint32_t* __wrap_xsdk_gpu_alloc(uint32_t size_bytes)
 {
     const uint32_t kb = ((size_bytes + 0xFFFFu) & ~0xFFFFu) >> 10;
+    {   volatile uint32_t* const q = gp_alloc(size_bytes);
+        if (q) { __atomic_add_fetch(&g_j360_gpu_live_kb, kb, __ATOMIC_RELAXED); return q; } }
     unsigned free_mb = ~0u;
     if (gpu_floor_mb()) {
         const unsigned floor_mb = size_bytes >= (1u << 20) ? gpu_floor_mb() : gpu_floor_mb() / 2u;
         MM_QUERY_STATISTICS_RESULT mm = { .size = sizeof mm };
         if (NT_SUCCESS(MmQueryStatistics(&mm))) free_mb = mm.title.available_pages / 256u;
+        if (free_mb != ~0u && free_mb < floor_mb + (kb >> 10) + 1u && j360_pager_on()) {   /* journey360: room made first */
+            (void)j360_pager_room(floor_mb + (kb >> 10) + 1u, 4000);
+            if (NT_SUCCESS(MmQueryStatistics(&mm))) free_mb = mm.title.available_pages / 256u;
+        }
         if (free_mb != ~0u && free_mb < floor_mb + (kb >> 10) + 1u) {
             const uint32_t r = __atomic_add_fetch(&g_j360_gpu_refused, 1, __ATOMIC_RELAXED);
             if (r <= 32 || (r & 255u) == 0) {
@@ -639,7 +1007,15 @@ volatile uint32_t* __wrap_xsdk_gpu_alloc(uint32_t size_bytes)
     const uint32_t t0 = gpu_ms();
     g_j360_gpu_making_t0 = t0;
     __atomic_store_n(&g_j360_gpu_making_kb, kb, __ATOMIC_RELEASE);
+    mm_enter();
     volatile uint32_t* p = __real_xsdk_gpu_alloc(size_bytes);
+    mm_leave();
+    for (uint32_t k = 1; !p && k <= 4 && j360_pager_on(); k++) {   /* enough free, but not in one piece: more of it */
+        (void)j360_pager_room(free_mb == ~0u ? 40u + 8u * k : free_mb + 8u * k, 2000);
+        mm_enter();
+        p = __real_xsdk_gpu_alloc(size_bytes);
+        mm_leave();
+    }
     __atomic_store_n(&g_j360_gpu_making_kb, 0, __ATOMIC_RELEASE);
     const uint32_t ms = gpu_ms() - t0;
     if (!p) {
@@ -669,6 +1045,11 @@ volatile uint32_t* __wrap_xsdk_gpu_alloc(uint32_t size_bytes)
 }
 void __wrap_xsdk_gpu_free(volatile uint32_t* memory)
 {
+    if (memory && s_gp) {
+        const uint32_t off = (uint32_t)(uintptr_t)memory - (uint32_t)(uintptr_t)s_gp;
+        const uint32_t kb = off < s_gp_n << 16 ? s_gp_len[off >> 16] * 64u : 0;
+        if (gp_free(memory)) { __atomic_sub_fetch(&g_j360_gpu_live_kb, kb, __ATOMIC_RELAXED); return; }
+    }
     if (memory) {
         const uint32_t page = (uint32_t)(uintptr_t)memory >> 16;
         for (uint32_t i = 0, h = page * 2654435761u >> 19; i < GPU_SLOTS; i++, h = (h + 1u) & (GPU_SLOTS - 1u)) {
@@ -682,7 +1063,9 @@ void __wrap_xsdk_gpu_free(volatile uint32_t* memory)
             if (!at) break;
         }
     }
+    mm_enter();
     __real_xsdk_gpu_free(memory);
+    mm_leave();
 }
 
 void* rh_code_pool(size_t bytes, size_t* got)
@@ -1280,6 +1663,7 @@ static int demand_commit(uint32_t a)
 {
     const uint32_t heap_end = 0x01000000u + xsdk_heap_reserve_limit;
     if (a < 0x00070000u || a >= 0x2FFF0000u || (a >= 0x01000000u && a < heap_end)) return 0;
+    if (j360_pager_managed(a)) return 0;   /* journey360: j360_pager_fault had it, and there was no memory */
     if (page_committed(a) == 1) {
         const uint32_t next = (a | 0xFFFu) + 1u;
         if ((a & 0xFFFu) >= 0xF80u && next < 0x2FFF0000u && !(next >= 0x01000000u && next < heap_end) &&
@@ -1397,7 +1781,8 @@ static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third,
     const uint32_t p0 = nparams > 0 ? rd32(rec + 20) : 0, p1 = nparams > 1 ? rd32(rec + 24) : 0;
     /* hw42: a write to a page the draw engine's write tracking protected (rsx_draw_engine.c rsx_wt_fault): writable
      * again and the instruction run again, on any thread, the kernel's writes to a guest buffer too */
-    if (code == 0xC0000005u && nparams > 1 && (p0 || s_wt_na || (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes))) {
+    if (code == 0xC0000005u && nparams > 1 && (p0 || s_wt_na || j360_pager_managed(p1) ||
+                                               (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes))) {
         extern int rsx_wt_fault_rw(uint32_t ea, int write);   /* hw47: reads too, for inaccessible pages */
         /* hw43: f360_wt_init's self-test (hw45: a read too, for an inaccessible page) */
         if (s_wt_test_page && p1 - s_wt_test_page < s_wt_test_bytes) {
@@ -1415,7 +1800,16 @@ static int32_t rh_fault_handler(uint32_t first, uint32_t second, uint32_t third,
             *(volatile uint32_t*)(uintptr_t)(ctx + 0x08) = rd32(ctx + 0x08) + 4u;
             return RH_CONTINUE_EXECUTION;
         }
+        if (j360_pager_managed(p1)) {   /* journey360: the block opened, committed or unpacked first (j360_pager.c) */
+            uint32_t next = 0;
+            const int r = j360_pager_fault(p1, &next);
+            if (r == 1) return RH_CONTINUE_EXECUTION;
+            if (r == 2 && rsx_wt_fault_rw(next, p0 != 0)) return RH_CONTINUE_EXECUTION;
+            if (r == 3 && demand_resume(ctx, rd32(ctx + 0x08), rd32(ctx + 0x0C), p0, p1,
+                                        !in_title_code(rd32(ctx + 0x08)), 2)) return RH_CONTINUE_EXECUTION;
+        }
         if ((p0 || s_wt_na) && rsx_wt_fault_rw(p1, p0 != 0)) return RH_CONTINUE_EXECUTION;
+        if (j360_pager_rescue(p1)) return RH_CONTINUE_EXECUTION;
     }
     const uint32_t iar = rd32(ctx + 0x08), lr = rd32(ctx + 0x0C), r1 = gpr_low(ctx, 1);
     /* hw09 (2026-11-20): the handler is the whole title's, and it ended the title for any exception at all, on any
