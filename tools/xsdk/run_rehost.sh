@@ -10,7 +10,11 @@ mkdir -p "$OUT"
 cd "$OUT"
 GAME="$ROOT/work/root"   # J360_GAME_ROOT=<dir> (one of the VAR=value arguments): another game root
 for a in "$@"; do case "$a" in J360_GAME_ROOT=*) GAME="${a#J360_GAME_ROOT=}";; esac; done
-env "$@" timeout $((SECS + 20)) qemu-ppc64 -cpu power9 /opt/journey360-xsdk/build-linux64/f360 \
+# The run's own copy of the binary: a build meanwhile neither disturbs it nor finds the file busy.
+BIN="/opt/journey360-xsdk/runbin-$NAME"
+cp /opt/journey360-xsdk/build-linux64/f360 "$BIN"
+trap 'rm -f "$BIN"' EXIT
+env "$@" timeout $((SECS + 20)) qemu-ppc64 -cpu power9 "$BIN" \
 	"$ROOT/work/elf/EBOOT.elf" "$ROOT/work/rehost/rehost.bin" "$GAME" "$SECS" \
 	> "$OUT/rehost.log" 2>&1
 echo "exit $? ($NAME)"

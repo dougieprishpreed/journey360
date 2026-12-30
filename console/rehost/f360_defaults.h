@@ -106,7 +106,11 @@ static const char* const k_f360_env_defaults[][2] = {
      * many a second as at 31) go beside the walk, and each frame's lists (images 1, 2, 7, 8) split four ways.
      * hw56b: 4, the fourth on 5 (the SPU threads'), below them: hw55's walker waited for jobs 41% of the time, and
      * the reverb's impulse cut to 250 ms (F360_REVERB_MS) leaves the sound engine much of 5. 3 puts it back. */
-    { "SPURS_JOB_WORKERS", "4" },
+    /* journey360 (round 10): 5, on 0, 4, 1, 3 and 2 (rehost_xsdk.c k_job_hw): 5 holds the sound engine's SPU threads, and
+     * a job on the worker there sat for up to 16 s on the eighth console boot. */
+    { "SPURS_JOB_WORKERS", "5" },
+    /* cellSpurs.c jcg_t: the guarded chains' jobs side by side on the workers, as the SPUs take them. */
+    { "SPURS_JC_PARALLEL", "1" },
     /* cellAvconfExt.c: the audio output a stereo TV's (LPCM 2 ch, as a PS3 on one reports it). hw21's game opened
      * an 8-channel port for the 7.1 it was offered, which the console folds to stereo anyway, and its SPU sound
      * engine processed all eight channels: a whole hardware thread, falling behind (the distorted sound). */

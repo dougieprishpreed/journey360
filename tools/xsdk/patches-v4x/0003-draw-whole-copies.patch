@@ -1,0 +1,24 @@
+diff --git a/src/command_buffer.c b/src/command_buffer.c
+index 44aefa7..4ec03a6 100644
+--- a/src/command_buffer.c
++++ b/src/command_buffer.c
+@@ -814,6 +814,19 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer commandBuffer, VkImage
+ 		Slices to;
+ 		const bool apart = v4x_texel_bytes(source->format) != v4x_texel_bytes(destination->format) ||
+ 			compressed_apart(source, destination);
++		// journey360: a whole colour level too, where the GPU can draw it. The CPU reads the source back from
++		// write-combined memory at 20-40 MB/s: 0.1-0.17 s for each 1280x720 colour feedback copy.
++		DrawnBlit whole;
++		if (!apart && drawn_copy(source, destination, region, &whole)) {
++			static bool said;
++			if (!said) {
++				said = true;
++				xsdk_log_write("vulkan4xenon: image copies of a level's texels drawn by the GPU, the first %ux%u, format %u",
++					(unsigned)region->extent.width, (unsigned)region->extent.height, (unsigned)source->format);
++			}
++			record_with_state(commandBuffer, COMMAND_DRAW_BLIT, &whole, sizeof whole);
++			continue;
++		}
+ 		if (!apart && whole_level(source, &region->srcSubresource, region->srcOffset, region->extent, &from) &&
+ 			whole_level(destination, &region->dstSubresource, region->dstOffset, region->extent, &to) &&
+ 			from.count == to.count) {

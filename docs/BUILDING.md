@@ -27,6 +27,8 @@ to `work\loader`, `360convert_work\prx` to `work\prx` and `360convert_work\rehos
 
 - The SPURS job bodies, policy modules and overlays:
   `py -3.13 -I tools\lift_spu_jobs.py work\elf\EBOOT.elf work\spu_jobs`
+  then `bash tools/xsdk/prepare_jobs.sh`, which readies them for the pass the build runs over them
+  (`tools/xsdk/spu_scalar.py`: scalar SPU work as the 360's own integer and float code).
 - The embedded SPU programs: ps3recomp's PORT_SPU_INPUTS step (`tools\build_pc.cmd` runs it once and leaves
   `work\spu_elf`).
 - The re-host header: `py -3.13 -I tools\rehost_header.py <lift dir> work\rehost`.

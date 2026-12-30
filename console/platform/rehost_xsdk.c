@@ -1241,7 +1241,10 @@ size_t rh_platform_patch(uint8_t* code, uint32_t code_va, uint32_t code_size, in
  * waits mostly on these job lists and on the renderer. */
 /* hw56b: a fourth on 5, the SPU threads', at -2 below them (SPURS_JOB_WORKERS=4, f360_defaults.h): it takes the
  * hardware thread while the sound engine sleeps, which hw56's 250 ms reverb impulse leaves it doing more. */
-static const uint32_t k_job_hw[4] = { 0, 4, 1, 5 };
+/* journey360 (round 10): 0, 4, 1, 3, 2, none on 5. Its SPU threads never let a -2 thread run for seconds on end: on the
+ * eighth console boot a sand job sat there 10 to 16 s a frame while its 15 siblings took 0.2 s each. 3 holds the
+ * chains' walkers, which only queue work now; 2 the renderer, asleep 90% of the time there. */
+static const uint32_t k_job_hw[5] = { 0, 4, 1, 3, 2 };
 /* hw68: the job chain's walker's hardware thread: F360_JC_HW=<n>, else 3; the A/B's mode 2 (ab2) 1, as hw60-hw67 */
 unsigned f360_chain_hw(int ab2)
 {
@@ -1263,7 +1266,7 @@ unsigned f360_thread_place_hw(unsigned role)
     case F360_HW_RENDER:  hw = 2; break;
     case F360_HW_SPU:     hw = 5; break;
     case F360_HW_AUDIO:   hw = 4; break;
-    case F360_HW_JOB:     hw = k_job_hw[__atomic_fetch_add(&job_next, 1, __ATOMIC_RELAXED) % 4]; break;
+    case F360_HW_JOB:     hw = k_job_hw[__atomic_fetch_add(&job_next, 1, __ATOMIC_RELAXED) % 5]; break;
     /* hw34: the backend's thread (rsx_be_thread.c) beside the renderer's on its core, at the default priority: above
      * the job worker there (-2). F360_BE_HW=<n> puts it elsewhere. */
     case F360_HW_BACKEND: { const char* e = getenv("F360_BE_HW");

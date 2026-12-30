@@ -146,17 +146,31 @@ add_custom_command(OUTPUT "${F360_HLE_NIDS}"
 # The game's lifted SPU code (game-derived, from work/): the embedded SPU programs (work/spu_elf, ps3recomp's
 # PORT_SPU_INPUTS output) and the SPURS jobs (work/spu_jobs, tools/lift_spu_jobs.py). Each image goes through
 # tools/spu_lane_rewrite.py so its halfword and byte lane indexing is right on a big-endian host.
+# journey360: J360_SPU_SCALAR (tools/xsdk/spu_scalar.py): the jobs' addresses, conditions, integers and single floats in
+# the integer and float units instead of lane 0 of vector registers, whose way to an address is a load-hit-store
+option(J360_SPU_SCALAR "the lifted SPU jobs' scalar work as scalar code" ON)
 file(GLOB F360_SPU_IMAGES "${F360_WORK}/spu_elf/*/spu_recomp.c" "${F360_WORK}/spu_jobs/lifted/*/spu_recomp.c")
 set(F360_SPU_SOURCES "")
 foreach(_s IN LISTS F360_SPU_IMAGES)
     get_filename_component(_d "${_s}" DIRECTORY)
     get_filename_component(_n "${_d}" NAME)
     set(_o "${CMAKE_BINARY_DIR}/spu/${_n}/spu_recomp.c")
-    add_custom_command(OUTPUT "${_o}"
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/spu/${_n}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_d}/spu_recomp.h" "${CMAKE_BINARY_DIR}/spu/${_n}/spu_recomp.h"
-        COMMAND "${Python3_EXECUTABLE}" -I "${F360_ROOT}/tools/spu_lane_rewrite.py" "${_s}" "${_o}"
-        DEPENDS "${_s}" "${F360_ROOT}/tools/spu_lane_rewrite.py")
+    if(J360_SPU_SCALAR AND _n MATCHES "^jjob_" AND EXISTS "${F360_WORK}/spu_jobs/images/${_n}.elf")
+        add_custom_command(OUTPUT "${_o}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/spu/${_n}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_d}/spu_recomp.h" "${CMAKE_BINARY_DIR}/spu/${_n}/spu_recomp.h"
+            COMMAND "${Python3_EXECUTABLE}" -I "${F360_ROOT}/tools/xsdk/spu_scalar.py" "${_s}" "${_o}.scalar"
+                --elf "${F360_WORK}/spu_jobs/images/${_n}.elf"
+            COMMAND "${Python3_EXECUTABLE}" -I "${F360_ROOT}/tools/spu_lane_rewrite.py" "${_o}.scalar" "${_o}"
+            DEPENDS "${_s}" "${F360_ROOT}/tools/spu_lane_rewrite.py" "${F360_ROOT}/tools/xsdk/spu_scalar.py")
+        list(APPEND J360_SPU_SCALAR_IMAGES "${_n}")
+    else()
+        add_custom_command(OUTPUT "${_o}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/spu/${_n}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_d}/spu_recomp.h" "${CMAKE_BINARY_DIR}/spu/${_n}/spu_recomp.h"
+            COMMAND "${Python3_EXECUTABLE}" -I "${F360_ROOT}/tools/spu_lane_rewrite.py" "${_s}" "${_o}"
+            DEPENDS "${_s}" "${F360_ROOT}/tools/spu_lane_rewrite.py")
+    endif()
     list(APPEND F360_SPU_SOURCES "${_o}")
 endforeach()
 foreach(_r "${F360_WORK}/spu_elf/spu_workloads.c" "${F360_WORK}/spu_jobs/spu_jobs.c")
@@ -165,7 +179,15 @@ foreach(_r "${F360_WORK}/spu_elf/spu_workloads.c" "${F360_WORK}/spu_jobs/spu_job
     endif()
 endforeach()
 list(LENGTH F360_SPU_IMAGES _nspu)
-message(STATUS "lifted SPU images: ${_nspu}")
+list(LENGTH J360_SPU_SCALAR_IMAGES _nscalar)
+message(STATUS "lifted SPU images: ${_nspu}, through spu_scalar.py: ${_nscalar}")
+if(J360_SPU_SCALAR)
+    file(GLOB _jjobs "${F360_WORK}/spu_jobs/lifted/jjob_*")
+    list(LENGTH _jjobs _njjobs)
+    if(_nscalar LESS _njjobs)   # prepared for the scalar pass (tools/xsdk/prepare_jobs.sh), they are slow without it
+        message(WARNING "spu_scalar.py takes ${_nscalar} of ${_njjobs} job images: work/spu_jobs/images lacks the others")
+    endif()
+endif()
 set_source_files_properties(${F360_SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "-O2;-w;-fno-strict-aliasing;-fwrapv")
 # hw25: the lifted SPU code's floats as the host's IEEE floats (spu_helpers_vmx.h SPU_VMX_APPROX_FLOAT), as RPCS3 runs
 # SPU code by default: one or two VMX instructions an op instead of the exact SPU forms' 10-25 and a branch. The jobs
@@ -187,6 +209,12 @@ if(NOT F360_SPU_EXACT_DOUBLE)
 endif()
 if(F360_SPU_PREF_CHECK)
     list(APPEND _f360_spu_defs "SPU_PREF_CHECK")
+endif()
+# journey360: the quadwords of a job's image that spu_scalar.py takes for constants, compared where they are used
+# ([spu] KCHECK lines; a test)
+option(J360_SPU_KCHECK "check the constants of the scalar SPU jobs" OFF)
+if(J360_SPU_KCHECK)
+    list(APPEND _f360_spu_defs "J360_SPU_KCHECK")
 endif()
 if(_f360_spu_defs)
     set_source_files_properties(${F360_SPU_SOURCES} PROPERTIES COMPILE_DEFINITIONS "${_f360_spu_defs}")
@@ -227,13 +255,14 @@ endif()
 # The re-hosted game: the core, the platform layer and its thunks, the reused scaffold files and the NID table.
 if(F360_PLATFORM STREQUAL "linux64")
     # journey360: platform/capture_linux64.c, the draw engine for a capture (RSX_REPLAY_CAPTURE)
-    set(F360_PLATFORM_SOURCES platform/rehost_linux64.c platform/capture_linux64.c rehost/rehost_linux64.S)
+    set(F360_PLATFORM_SOURCES platform/rehost_linux64.c platform/capture_linux64.c platform/j360_jobrec.c
+        rehost/rehost_linux64.S)
     set_source_files_properties(platform/capture_linux64.c PROPERTIES
         INCLUDE_DIRECTORIES "${PS3RECOMP_DIR}/libs/video;${PS3RECOMP_DIR}/include")
 else()
     set(F360_PLATFORM_SOURCES platform/rehost_xsdk.c platform/f360_watch.c rehost/rehost_xsdk.S)
 endif()
-add_executable(f360 rehost/rehost_main.c rehost/rehost.c rehost/rehost_glue.c rehost/j360_hle.c rehost/j360_pager.c ${F360_PLATFORM_SOURCES}
+add_executable(f360 platform/j360_spu_tables.c rehost/rehost_main.c rehost/rehost.c rehost/rehost_glue.c rehost/j360_hle.c rehost/j360_pager.c ${F360_PLATFORM_SOURCES}
     ${F360_SCAFFOLD_REUSED} "${F360_HLE_NIDS}" ${F360_SPU_SOURCES})
 target_include_directories(f360 PRIVATE "${F360_WORK}/rehost" rehost)
 if(F360_PLATFORM STREQUAL "linux64")

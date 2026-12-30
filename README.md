@@ -91,7 +91,13 @@ of the sound streams) are stored shortened, and the port finds them under those 
 - Round 9: Journey keeps the whole game's shared art in memory, about 60 MB more than the 360 has left for it. Memory the
   game isn't using is now compressed in the background and unpacked the moment the game touches it. The graphics
   memory is set aside in one piece at the start. In `j360_env.txt`, `J360_PAGER=0` switches the compression off.
-- Next: console test results, then whatever they show.
+  The eighth sat on the black screen because it was only drawing about one frame every eight seconds.
+- Round 10: speed. Nearly all of that time was the PS3's helper-processor (SPU) work, which the 360 has to do on its
+  three main cores. That code is now rebuilt in a form the 360 runs well, about five times cheaper by our measurements,
+  and shared between more threads. A picture the game reads back while drawing is now copied by the graphics chip
+  instead of the processor. By estimate this still leaves the title at a few frames a second: it should get past the
+  black screen, but **it is not at playable speed yet**.
+- Next: the console's own timings, then rewriting the heaviest effects (sand, dunes, cloth) for the 360.
 
 ## Credits
 

@@ -48,6 +48,7 @@ static const struct { uint32_t addr, size; const char* what; } k_regions[] = {
 enum { STACK_TOP = 0x0FF00000u, STACK_SIZE = 0x00400000u };   /* 4 MB: host code runs on it too */
 
 static volatile unsigned s_flips;
+unsigned long long rh_flips(void) { return s_flips; }   /* journey360: platform/j360_jobrec.c */
 
 #if defined(__linux__)
 #include <signal.h>
@@ -911,6 +912,10 @@ int main(int argc, char** argv)
     lv2_init_syscalls();
     rh_install_runtime_hooks();
 
+#if !defined(F360_XSDK)
+    {   extern int j360_jobrec_init(void);   /* platform/j360_jobrec.c: J360_JOB_REC, J360_JOB_REPLAY */
+        if (j360_jobrec_init()) { fflush(NULL); _exit(0); } }
+#endif
     pthread_t th;
 #if defined(F360_XSDK)
     { extern unsigned (*g_rsx_free_mb_fn)(void); g_rsx_free_mb_fn = rh_title_free_mb; }   /* hw31: rsx_draw_engine.c */

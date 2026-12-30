@@ -93,7 +93,7 @@ index 8b002ffe..8dc33497 100644
  }
  
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index 846f0a71..6c49759e 100644
+index 846f0a71..f7e59dc4 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
 @@ -1321,6 +1321,14 @@ s32 cellSpursCreateTask(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
@@ -111,15 +111,53 @@ index 846f0a71..6c49759e 100644
                  if (sz)
                      /* Async: SPURS tasks are persistent workers — running them
                       * inline would block this PPU thread forever (deadlock). */
-@@ -2648,6 +2656,7 @@ static struct {
+@@ -2646,8 +2654,10 @@ static struct {
+     u32 entry_ea;     /* first command word EA */
+     u16 size_desc;
      u16 max_grab;
++    u32 max_cont;            /* journey360: how many SPUs may run its jobs at once */
      int run_count;
      volatile long running;   /* 1 while a host thread walks this chain */
 +    volatile long shut;      /* journey360: ShutdownJobChain called since the last run (ends a guard wait) */
  } s_jobchains[MAX_JOBCHAINS];
  /* forever360: 1 when a run was asked for while the chain was being walked (jc_start, jc_thread). */
  static volatile long s_jc_pending[MAX_JOBCHAINS];
-@@ -2817,7 +2826,7 @@ enum {                              /* CellSpursJobHeader (48 B) */
+@@ -2706,7 +2716,7 @@ s32 cellSpursJobChainAttributeSetName(u64 attr_ea, u64 name_ea)
+ }
+ 
+ /* Register (or re-register) a job chain handle. Shared by both Create forms. */
+-static s32 jc_register(u32 jc_ea, u32 entry_ea, u16 size_desc, u16 max_grab,
++static s32 jc_register(u32 jc_ea, u32 entry_ea, u16 size_desc, u16 max_grab, u32 max_cont,
+                        const char* who)
+ {
+     for (int i = 0; i < MAX_JOBCHAINS; i++) {
+@@ -2715,6 +2725,7 @@ static s32 jc_register(u32 jc_ea, u32 entry_ea, u16 size_desc, u16 max_grab,
+             s_jobchains[i].entry_ea  = entry_ea;
+             s_jobchains[i].size_desc = size_desc;
+             s_jobchains[i].max_grab  = max_grab;
++            s_jobchains[i].max_cont  = max_cont ? max_cont : 1u;
+             s_jobchains[i].run_count = 0;
+             return CELL_OK;
+         }
+@@ -2750,7 +2761,7 @@ s32 cellSpursCreateJobChainWithAttribute(u64 spurs_ea, u64 jc_ea, u64 attr_ea)
+            name_ea ? (const char*)(vm_base + name_ea) : "-");
+ 
+     return jc_register((u32)jc_ea, entry, (u16)(sd_mg >> 16), (u16)(sd_mg & 0xFFFFu),
+-                       "CreateJobChainWithAttribute");
++                       vm_read32((u32)attr_ea + JCATTR_MAX_CONT), "CreateJobChainWithAttribute");
+ }
+ 
+ /* cellSpursCreateJobChain -- the no-attribute form, and the one the WWS job
+@@ -2785,7 +2796,7 @@ s32 cellSpursCreateJobChain(u64 spurs_ea, u64 jc_ea, u64 entry_ea,
+             jc_dump_commands("CreateJobChain", (u32)entry_ea, 16);
+     }
+     return jc_register((u32)jc_ea, (u32)entry_ea, (u16)sizeJobDescriptor,
+-                       (u16)maxGrabbedJob, "CreateJobChain");
++                       (u16)maxGrabbedJob, maxContention, "CreateJobChain");
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -2817,7 +2828,7 @@ enum {                              /* CellSpursJobHeader (48 B) */
   * inside cellSpursRunJobChain (its walk) and its render thread idle. Each runner (the walker's SPU number 0, the
   * workers 1-5) keeps the job it runs and since when; each walking thread its chain, command and since when; the
   * timed waits below and cellSpurs_watch (the heartbeat's) print them once a stall passes 3 s. */
@@ -128,7 +166,84 @@ index 846f0a71..6c49759e 100644
  static volatile struct { u32 ea, bin; unsigned long long t0; } s_jcw_run[JC_WATCH_RUNNERS];
  static volatile struct { unsigned long tid; u32 jc, pc, op, ext; unsigned long long t0, cmd_t0; } s_jcw_walk[JC_WATCH_WALKS];
  static void jc_run_one_job_body(u32 job_ea, int idx, u32 size_desc);
-@@ -3106,10 +3115,22 @@ static void jc_watch_state(const char* why)
+@@ -2893,6 +2904,50 @@ static struct {
+     u32 a_head, a_tail, a_out;            /* queued at a_tail, taken at a_head; a_out queued or running */
+ } s_jcp = { SRWLOCK_INIT };
+ static volatile long s_jcp_busy;
++/* journey360 (round 10): SPURS_JC_PARALLEL=1: a guarded chain's jobs as the PS3's SPUs take them. The walker only reads
++ * the commands and queues the jobs, on a queue of the chain's own; the workers take jobs from every chain, up to each
++ * chain's maxContention at once; a SYNC, a GUARD and the walk's end wait for that chain's jobs alone. Before, each of
++ * Journey's nine chains ran its JOB commands one after another on its own walker, all nine walkers on one hardware
++ * thread, and one JOBLIST at a time had the workers: on the eighth console boot 15 of a list's 16 sand jobs took 0.2 s
++ * each while the one on a starved worker took 16 s, and the other chains ran everything serially beside it. */
++enum { JCG_RANGES = 32 };
++typedef struct {
++    u32 max, out, running;                /* jobs queued or running, and of them running */
++    u32 head, tail;
++    struct { u32 base, stride, count, next, first_idx; } r[JCG_RANGES];
++    CONDITION_VARIABLE done;
++} jcg_t;
++static jcg_t s_jcg[MAX_JOBCHAINS];        /* by the chain's place in s_jobchains; under s_jcp.lock */
++static u32 s_jcg_ready, s_jcg_idle, s_jcg_cursor;   /* jobs not taken yet; workers asleep; the chain served last */
++static int jcg_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("SPURS_JC_PARALLEL"); const char* n = getenv("SPURS_NO_CHAIN_EVENTS");
++        on = e && *e == '1' && n && *n && *n != '0';   /* a job's completion event isn't sent from here */
++    }
++    return on;
++}
++/* A job a worker may take now, the chains in turn; under s_jcp.lock. */
++static jcg_t* jcg_take(u32* ea, u32* idx, u32* stride)
++{
++    if (!s_jcg_ready) return NULL;
++    for (u32 k = 1; k <= MAX_JOBCHAINS; k++) {
++        const u32 c = (s_jcg_cursor + k) % MAX_JOBCHAINS;
++        jcg_t* const g = &s_jcg[c];
++        if (g->head == g->tail || g->running >= g->max) continue;
++        const u32 q = g->head % JCG_RANGES, n = g->r[q].next++;
++        *ea = g->r[q].base + n * g->r[q].stride;
++        *idx = g->r[q].first_idx + n;
++        *stride = g->r[q].stride;
++        if (g->r[q].next == g->r[q].count) g->head++;
++        g->running++;
++        s_jcg_ready--;
++        s_jcg_cursor = c;
++        return g;
++    }
++    return NULL;
++}
+ /* forever360 (hw62): one job's work in parts that the pool's idle workers share (spurs_parallel_for, below), under
+  * s_jcp.lock. hw61's console: image 5 (one job at a time, ~0.4-0.8 ms each, ~30 a frame) the main thread waited on
+  * (~19 ms a frame) while the other workers slept. */
+@@ -2992,6 +3047,25 @@ static DWORD WINAPI jc_pool_worker(LPVOID p)
+     { extern void spu_stack_track_self(void); spu_stack_track_self(); }   /* its depth at exit, on the test host */
+     AcquireSRWLockExclusive(&s_jcp.lock);
+     for (;;) {
++        if (jcg_on()) {   /* journey360: the guarded chains' jobs */
++            u32 ea, idx, stride;
++            jcg_t* const g = jcg_take(&ea, &idx, &stride);
++            if (g) {
++                ReleaseSRWLockExclusive(&s_jcp.lock);
++                jc_run_one_job(ea, (int)idx, stride);
++                AcquireSRWLockExclusive(&s_jcp.lock);
++                /* a chain that was at its limit has room again: a sleeper may take its next job if this one doesn't */
++                if (g->running-- >= g->max && g->head != g->tail && s_jcg_idle) WakeAllConditionVariable(&s_jcp.work);
++                if (--g->out == 0) WakeAllConditionVariable(&g->done);
++                continue;
++            }
++            if (!(s_jcp.next < s_jcp.count || s_jcp.a_head != s_jcp.a_tail || (s_jps.fn && s_jps.next < s_jps.count))) {
++                s_jcg_idle++;
++                SleepConditionVariableSRW(&s_jcp.work, &s_jcp.lock, INFINITE, 0);
++                s_jcg_idle--;
++                continue;
++            }
++        }
+         /* hw59's A/B sat this worker out in mode 2 on the main thread's core: the same frame rate either way (hw60) */
+         while (!(s_jcp.next < s_jcp.count || s_jcp.a_head != s_jcp.a_tail || (s_jps.fn && s_jps.next < s_jps.count)))
+             SleepConditionVariableSRW(&s_jcp.work, &s_jcp.lock, INFINITE, 0);
+@@ -3106,10 +3180,22 @@ static void jc_watch_state(const char* why)
              "%u finished, base 0x%08X%s\n", why, s_jcp.a_out, s_jcp.a_head, s_jcp.a_tail, s_jcp.next, s_jcp.count,
              s_jcp.finished, s_jcp.base, s_jcp_busy ? " (open)" : "");
      for (int i = 0; i < JC_WATCH_WALKS; i++)
@@ -154,7 +269,7 @@ index 846f0a71..6c49759e 100644
      for (int i = 0; i < JC_WATCH_RUNNERS; i++)
          if (s_jcw_run[i].t0)
              fprintf(stderr, "[cellSpurs] watch: runner %d: job 0x%08X (binary 0x%08X) for %llu ms\n", i,
-@@ -3156,6 +3177,22 @@ static void jc_async_wait(void)
+@@ -3156,6 +3242,22 @@ static void jc_async_wait(void)
  }
  
  /* hw26: the heartbeat's check (console and test host): a walk 3 s on one command, told once a stall. */
@@ -177,7 +292,7 @@ index 846f0a71..6c49759e 100644
  void cellSpurs_watch(void)
  {
      extern unsigned long long ps3_ms_now(void);
-@@ -3163,7 +3200,8 @@ void cellSpurs_watch(void)
+@@ -3163,7 +3265,8 @@ void cellSpurs_watch(void)
      const unsigned long long now = ps3_ms_now();
      for (int i = 0; i < JC_WATCH_WALKS; i++) {
          const unsigned long long t0 = s_jcw_walk[i].t0, c0 = s_jcw_walk[i].cmd_t0;
@@ -187,7 +302,7 @@ index 846f0a71..6c49759e 100644
              told_t0[i] = c0;
              static int said;
              if (said++ < 16) jc_watch_state("a walk 3 s on one command");
-@@ -3178,9 +3216,11 @@ static int jc_pool_workers(void)
+@@ -3178,9 +3281,11 @@ static int jc_pool_workers(void)
      int n = e ? atoi(e) : 0;
      if (n < 0) n = 0;
      if (n > JC_POOL_MAX) n = JC_POOL_MAX;
@@ -201,7 +316,41 @@ index 846f0a71..6c49759e 100644
  #else
      const unsigned stack = 16u << 20;
  #endif
-@@ -3260,6 +3300,19 @@ static struct {
+@@ -3191,6 +3296,33 @@ static int jc_pool_workers(void)
+     return n;
+ }
+ 
++/* journey360: n jobs, stride bytes apart from base, onto chain g's queue; and the wait for all it has out */
++static void jcg_submit(jcg_t* g, u32 max, u32 base, u32 n, u32 stride, u32 first_idx)
++{
++    if (!n) return;
++    AcquireSRWLockExclusive(&s_jcp.lock);
++    while (g->tail - g->head >= JCG_RANGES) SleepConditionVariableSRW(&g->done, &s_jcp.lock, 2, 0);
++    const u32 q = g->tail % JCG_RANGES;
++    g->r[q].base = base; g->r[q].stride = stride; g->r[q].count = n; g->r[q].next = 0; g->r[q].first_idx = first_idx;
++    g->max = max;
++    g->tail++;
++    g->out += n;
++    s_jcg_ready += n;
++    if (s_jcg_idle) WakeAllConditionVariable(&s_jcp.work);
++    ReleaseSRWLockExclusive(&s_jcp.lock);
++}
++static void jcg_wait(jcg_t* g)
++{
++    AcquireSRWLockExclusive(&s_jcp.lock);
++    int slices = 0;
++    while (g->out)
++        if (!SleepConditionVariableSRW(&g->done, &s_jcp.lock, 1000, 0) && ++slices == 3) {
++            static int said;
++            if (said++ < 8) jc_watch_state("a chain waits 3 s for its jobs");
++        }
++    ReleaseSRWLockExclusive(&s_jcp.lock);
++}
++
+ /* A JOBLIST's n jobs, stride bytes apart from arr, numbered from first_idx. */
+ static void jc_run_list(u32 arr, u32 n, u32 stride, u32 first_idx)
+ {
+@@ -3260,6 +3392,19 @@ static struct {
      int active;
  } s_jobguards[MAX_JOBGUARDS];
  
@@ -221,7 +370,7 @@ index 846f0a71..6c49759e 100644
  static int jg_find(u32 ea)
  {
      for (int i = 0; i < MAX_JOBGUARDS; i++)
-@@ -3316,11 +3369,14 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
+@@ -3316,11 +3461,14 @@ s32 cellSpursJobGuardNotify(u64 guard_ea)
       * OBSERVED zero, which threw away any notify that arrived while the job
       * was still running -- the title notified 6 times and the chain completed
       * 2 laps, so the thread waiting on the other 4 completions never woke. */
@@ -236,7 +385,7 @@ index 846f0a71..6c49759e 100644
      { static int _n = 0;
        if (PS3_LOG_FIRST(_n, 8))
            printf("[cellSpurs] JobGuardNotify(0x%08X) -> %u remaining\n",
-@@ -3334,8 +3390,10 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
+@@ -3334,8 +3482,10 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
      u32 ea = (u32)guard_ea;
      int i = jg_find(ea);
      if (i < 0) return CELL_SPURS_TASK_ERROR_INVAL;
@@ -247,7 +396,7 @@ index 846f0a71..6c49759e 100644
      return CELL_OK;
  }
  
-@@ -3343,11 +3401,37 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
+@@ -3343,11 +3493,37 @@ s32 cellSpursJobGuardReset(u64 guard_ea)
   * chain then gives up this pass rather than spinning the walker thread
   * forever). An unknown guard opens immediately -- a chain guarded by something
   * we never saw initialised must not deadlock the walker. */
@@ -286,7 +435,7 @@ index 846f0a71..6c49759e 100644
          if (s_jobguards[i].pending >= s_jobguards[i].reset) {
              /* Consume exactly one release worth of credits, so notifies that
               * arrived during the previous lap still count. */
-@@ -3355,8 +3439,10 @@ static int jg_wait(u32 ea)
+@@ -3355,8 +3531,10 @@ static int jg_wait(u32 ea)
              if (!s_jobguards[i].auto_reset) s_jobguards[i].reset = 0;
              s_jobguards[i].count = s_jobguards[i].reset;
              vm_write32(ea, s_jobguards[i].count);
@@ -297,16 +446,65 @@ index 846f0a71..6c49759e 100644
  #ifdef _WIN32
          Sleep(1);
  #else
-@@ -3654,7 +3740,7 @@ static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t*
+@@ -3545,6 +3723,8 @@ static void jc_execute(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t* rs)
+         s_jcw_walk[slot].cmd_t0 = s_jcw_walk[slot].t0 = ps3_ms_now();
+     }
+     jc_execute_body(entry_ea, jc_ea, size_desc, rs);
++    if (jcg_on())   /* journey360: whatever way the walk ended, its jobs first */
++        for (int i = 0; i < MAX_JOBCHAINS; i++) if (s_jobchains[i].jc_ea == jc_ea) { jcg_wait(&s_jcg[i]); break; }
+     if (slot >= 0) s_jcw_walk[slot].t0 = 0;
+ }
+ static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t* rs)
+@@ -3554,6 +3734,7 @@ static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t*
+     u32 steps = 0;
+     u64 h = 0xCBF29CE484222325ull;
+     int plain = 1;                                        /* no CALL/RET/GUARD seen: a resume point is safe */
++    jcg_t* g = NULL; u32 g_max = 1;                       /* journey360: from its first GUARD, the chain's queue */
+     int same = 0;
+     u32 from = rs ? jc_resume_pc(entry_ea, size_desc, rs, &steps, &h, &same) : 0;
+     /* forever360 (hw60): a run asked for while the walker walked, whose walk took everything there was (the PS3's
+@@ -3605,7 +3786,8 @@ static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t*
+             int idx = jobs++;
+             {   /* forever360 (hw23): SPURS_JOB_ASYNC's binaries run beside the walk */
+                 const u32 desc = (u32)(cmd & ~7ull);
+-                if (!(jc_async_eligible(desc) && jc_async_submit(desc, (u32)idx, size_desc)))
++                if (g) jcg_submit(g, g_max, desc, 1, size_desc, (u32)idx);
++                else if (!(jc_async_eligible(desc) && jc_async_submit(desc, (u32)idx, size_desc)))
+                     jc_run_one_job(desc, idx, size_desc);
+             }
+             idle = 0;                    /* real work: the chain is healthy */
+@@ -3654,7 +3836,11 @@ static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t*
          }
          if (op == 7 && ext == (7 | (1 << 3))) {           /* GUARD */
              u32 g_ea = (u32)(cmd & ~127ull);
 -            if (!jg_wait(g_ea)) return;                  /* still closed */
++            if (g) jcg_wait(g);
++            else if (jcg_on() && t_jc_own_thread && jc_pool_workers() > 0)
++                for (int i = 0; i < MAX_JOBCHAINS; i++)
++                    if (s_jobchains[i].jc_ea == jc_ea) { g = &s_jcg[i]; g_max = s_jobchains[i].max_cont; break; }
 +            if (!jg_wait(g_ea, jc_ea)) return;           /* still closed, or the chain shut down */
              pc += 8; continue;
          }
          /* forever360: JOBLIST (6). The command is the EA of a CellSpursJobList (SDK cell/spurs/job_chain.h: u32
-@@ -3701,6 +3787,7 @@ static DWORD WINAPI jc_thread(LPVOID p)
+@@ -3674,7 +3860,8 @@ static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t*
+                 const u32 cnt = n < 4096u ? n : 4096u;
+                 { extern u32 g_spurs_job_ls_handle; g_spurs_job_ls_handle = jc_ea; }
+                 const int first = jobs;
+-                jc_run_list(arr, cnt, sz, (u32)first);   /* SPURS_JOB_WORKERS: in parallel, all done on return */
++                if (g) jcg_submit(g, g_max, arr, cnt, sz, (u32)first);
++                else jc_run_list(arr, cnt, sz, (u32)first);   /* SPURS_JOB_WORKERS: in parallel, all done on return */
+                 for (u32 k = 0; k < cnt; k++) jc_signal_done(jc_ea, jobs++);
+             }
+             if (rs) { h = jc_hash_step(h, cmd, size_desc); steps++; }
+@@ -3687,6 +3874,7 @@ static void jc_execute_body(u32 entry_ea, u32 jc_ea, u32 size_desc, jc_resume_t*
+           if (s_ops && s_n < 400) { s_n++;
+               printf("[cellSpurs] chain 0x%08X pc=0x%08X skips cmd 0x%016llX (op %u ext %u)\n", jc_ea, pc,
+                      (unsigned long long)cmd, op, ext); } }
++        if (op == 2 && g) jcg_wait(g);
+         if (op == 2) jc_async_wait();   /* forever360: SYNC / LWSYNC: the jobs SPURS_JOB_ASYNC sent off done first */
+         /* NOP(0) / SYNC+LWSYNC(2, one virtual SPU: nothing to wait for) /
+          * FLUSH(5) / JOBLIST(6, nested arrays TODO) / SET_LABEL */
+@@ -3701,6 +3889,7 @@ static DWORD WINAPI jc_thread(LPVOID p)
  {
      int slot = (int)(intptr_t)p;
      ps3_thread_name("spurs jc %d", slot);
@@ -314,7 +512,7 @@ index 846f0a71..6c49759e 100644
      /* TIMING PROBE (SPURS_JC_DELAY=ms): the real jm2 chain walker is async and
       * picks up jobs as the PPU appends them + fills their descriptors. Our walk
       * is one-shot; if it reads descriptors before the PPU populates the I/O
-@@ -3850,7 +3937,9 @@ static int jc_holds_sync_job(u32 entry_ea)
+@@ -3850,7 +4039,9 @@ static int jc_holds_sync_job(u32 entry_ea)
          if (op == 7) {
              const u32 ext = (u32)(cmd & 127);
              if (ext == JC_END_EXT) { r = 0; break; }
@@ -325,7 +523,7 @@ index 846f0a71..6c49759e 100644
              break;                                        /* RET, ABORT, other */
          }
          if (op == 4) break;                               /* CALL */
-@@ -3885,6 +3974,7 @@ static DWORD WINAPI jc_walker(LPVOID p)
+@@ -3885,6 +4076,7 @@ static DWORD WINAPI jc_walker(LPVOID p)
      unsigned at_hw = f360_thread_place_hw(10u);   /* F360_HW_CHAIN, first */
  #endif
      ps3_thread_name("spurs jc walker %d", i);
@@ -333,16 +531,18 @@ index 846f0a71..6c49759e 100644
      { extern void spu_stack_track_self(void); spu_stack_track_self(); }
      for (;;) {
  #if defined(F360_XSDK)
-@@ -3964,7 +4054,7 @@ static int jc_async_kick(int i)
+@@ -3964,7 +4156,9 @@ static int jc_async_kick(int i)
      }
      if (!__atomic_load_n(&s_jcw[i].started, __ATOMIC_ACQUIRE)) {
  #if defined(F360_XSDK)
 -        const unsigned stack = 2u << 20;   /* committed whole on the console (jc_pool_workers) */
-+        const unsigned stack = 640u << 10;   /* committed whole on the console (jc_pool_workers) */
++        /* committed whole on the console (jc_pool_workers); journey360: a guarded chain's walker runs no job itself */
++        const unsigned stack = jcg_on() && jc_pool_workers() > 0 &&
++            (vm_read64(s_jobchains[i].entry_ea) & 127) == (7 | (1 << 3)) ? 96u << 10 : 640u << 10;
  #else
          const unsigned stack = 16u << 20;
  #endif
-@@ -3990,6 +4080,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
+@@ -3990,6 +4184,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
      for (int i = 0; i < MAX_JOBCHAINS; i++) {
          if (s_jobchains[i].jc_ea != (u32)jc_ea) continue;
          s_jobchains[i].run_count++;
@@ -350,7 +550,7 @@ index 846f0a71..6c49759e 100644
          if (s_jobchains[i].run_count <= 3) {
              printf("[cellSpurs] %s(jc=0x%08X) run#%d entry=0x%08X\n",
                     who, (u32)jc_ea, s_jobchains[i].run_count, s_jobchains[i].entry_ea);
-@@ -4043,6 +4134,10 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
+@@ -4043,6 +4238,10 @@ s32 cellSpursShutdownJobChain(u64 jc_ea)
      for (int i = 0; i < MAX_JOBCHAINS; i++) {
          if (s_jobchains[i].jc_ea == (u32)jc_ea) {
              s_jobchains[i].running = 0;   /* stop the walker; Join can now succeed */
@@ -1733,7 +1933,7 @@ index dc6ddd45..4e93fd99 100644
          u32 lo = control1 & 0xFFu;
          switch (lo) {
 diff --git a/libs/video/rsx_vulkan_backend.c b/libs/video/rsx_vulkan_backend.c
-index cbbac65c..779204b8 100644
+index cbbac65c..40957644 100644
 --- a/libs/video/rsx_vulkan_backend.c
 +++ b/libs/video/rsx_vulkan_backend.c
 @@ -45,7 +45,7 @@
@@ -2160,7 +2360,7 @@ index cbbac65c..779204b8 100644
      if (vk_eng_rt_index(cf) < 0) {
          if (!(s_e2.warned & 1u)) { VK_LOG("engine: colour format %d not supported yet\n", (int)rt_fmt); s_e2.warned |= 1u; }
          return 0;
-@@ -4874,6 +5086,214 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
+@@ -4874,6 +5086,231 @@ static u32 vk_eng_pipeline_create(void* user, const char* vs_hlsl, const char* p
      return slot + 1u;
  }
  
@@ -2361,6 +2561,23 @@ index cbbac65c..779204b8 100644
 +        s_hdr_full++;
 +        return P;
 +    }
++    if (!tn && P->rs.blend_enable && rt0) {   /* Xenos can't: which target, and what is drawn into it */
++        static u32 said;
++        if (said++ < 24u) {
++            char tx[160]; size_t o = 0;
++            tx[0] = 0;
++            for (u32 u = 0; u < 16u; u++) {
++                const vk_eng_obj* t = ((s_e2.tex_mask >> u) & 1u) && s_e2.tex[u] < VK_ENG_MAX_OBJ ? &s_eobj[s_e2.tex[u]] : NULL;
++                if (t && t->kind == VK_ENG_VIEW && t->surface && t->surface < VK_ENG_MAX_OBJ) t = &s_eobj[t->surface];
++                if (t && o < sizeof tx - 40u) o += (size_t)snprintf(tx + o, sizeof tx - o, " %u:%ux%u fmt %d%s", u, t->w, t->h,
++                                                                    (int)t->fmt, t->narrow ? " narrow" : "");
++            }
++            VK_LOG("engine: blending into a %ux%u half-float target: sf 0x%04X df 0x%04X eq 0x%04X (alpha sf 0x%04X df "
++                   "0x%04X eq 0x%04X), mask 0x%08X, samples%s\n", rt0->w, rt0->h, (unsigned)P->rs.sf_rgb,
++                   (unsigned)P->rs.df_rgb, (unsigned)P->rs.eq_rgb, (unsigned)P->rs.sf_a, (unsigned)P->rs.df_a,
++                   (unsigned)P->rs.eq_a, (unsigned)P->rs.color_mask, tx);
++        }
++    }
 +    const u32 h = vk_eng_pipeline_create_in(NULL, P->src_vs, P->src_ps, &P->rs, P->src_layout, P->stride, P->src_rt,
 +                                            P->rt_count, m, 1, (int)tn);
 +    if (h) s_hdr_twins++;
@@ -2375,7 +2592,7 @@ index cbbac65c..779204b8 100644
  static void vk_eng_pipeline_release(void* user, u32 pipeline)
  {
      (void)user;
-@@ -4888,8 +5308,14 @@ static void vk_eng_pipeline_release(void* user, u32 pipeline)
+@@ -4888,8 +5325,14 @@ static void vk_eng_pipeline_release(void* user, u32 pipeline)
      if (P->vs) pvkDestroyShaderModule(s_vk.device, P->vs, NULL);
      if (P->fs) pvkDestroyShaderModule(s_vk.device, P->fs, NULL);
      free(P->vpmap);
@@ -2390,7 +2607,7 @@ index cbbac65c..779204b8 100644
  }
  
  /* forever360 (hw34): the Vulkan format of each RSX_BE_VF_*, its components' bytes and count (rsx_draw_engine.h) */
-@@ -5063,6 +5489,19 @@ static VkPipeline vk_eng_variant_nl(vk_eng_pipe* P, u32 topo_idx, const rsx_be_v
+@@ -5063,6 +5506,19 @@ static VkPipeline vk_eng_variant_nl(vk_eng_pipe* P, u32 topo_idx, const rsx_be_v
              }
              tblend = (rs->blend_mrt >> r) & 1u;
          }
@@ -2410,7 +2627,7 @@ index cbbac65c..779204b8 100644
          if (tblend && !blendable) {
              tblend = 0;
              if (!(s_e2.warned & 256u)) {
-@@ -5545,9 +5984,12 @@ static int vk_eb_on(void)
+@@ -5545,9 +6001,12 @@ static int vk_eb_on(void)
          if (!(rsx_hw35_off() & 33554432u)) { s_eb.vb_cap = 6u * mb; s_eb.ib_cap = 1u * mb; }
      }
      { const char* r = getenv("F360_VK_RINGS");   /* "<vertices>,<indices>,<uniforms>,<staging>" in MB, for measuring */
@@ -2426,15 +2643,65 @@ index cbbac65c..779204b8 100644
        } }
      VkPhysicalDeviceProperties p;
      pvkGetPhysicalDeviceProperties(s_vk.phys, &p);
-@@ -6193,6 +6635,7 @@ static void vk_eng_draw_body(void* user, rsx_topology topology, const void* vert
+@@ -6181,6 +6640,45 @@ static void vk_nat_copy(u8* dst, VkDeviceSize sub[RSX_BE_MAX_VSTREAMS], u32 vert
+     }
+ }
+ 
++/* journey360 (round 10): a half-float target kept as one (narrower than J360_FP16_NARROW_MINW) that a blended draw goes
++ * into: Xenos blends no float target, and the console refused those draws (the title's glow, source alpha and one into a
++ * 320x180 target: 62 of the eighth boot's 5,766 draws). It becomes a narrowed one from here on. What it held is lost, once:
++ * the game draws the chain anew each frame. */
++static void vk_hdr_narrow_now(u32 hd)
++{
++    vk_eng_obj* const o = &s_eobj[hd];
++    vk_image im;
++    memset(&im, 0, sizeof im);
++    if (vk_create_image(&im, VK_FORMAT_R8G8B8A8_UNORM, o->w, o->h,
++                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
++                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT)) {
++        vk_destroy_image(&im);
++        return;
++    }
++    if (vk_begin()) { vk_destroy_image(&im); return; }
++    vk_barrier_image(im.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED);
++    VkClearColorValue zero = { .float32 = { 0.0f, 0.0f, 0.0f, 0.0f } };
++    VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
++    pvkCmdClearColorImage(s_vk.cmd, im.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &r);
++    if (vk_submit_and_wait()) { vk_destroy_image(&im); return; }
++    for (u32 i = 1; i < VK_ENG_MAX_OBJ; i++)          /* its views and framebuffers name the old image */
++        if (s_eobj[i].kind == VK_ENG_VIEW && s_eobj[i].surface == hd) {   /* the handles stay: the engine may hold them */
++            vk_destroy_image(&s_eobj[i].im);
++            if (vk_eng_make_view(im.img, VK_FORMAT_R8G8B8A8_UNORM, 1, vk_remap(s_eobj[i].remap, s_eobj[i].rsx_fmt), 0,
++                                 &s_eobj[i].im.view)) memset(&s_eobj[i], 0, sizeof s_eobj[i]);
++            else s_eobj[i].fmt = VK_FORMAT_R8G8B8A8_UNORM;
++        }
++    vk_eng_drop_framebuffers();
++    vk_destroy_image(&o->im);
++    s_res_gen++;
++    o->im = im;
++    o->fmt = VK_FORMAT_R8G8B8A8_UNORM;
++    o->bpp = 4;
++    o->narrow = 1;
++    static u32 said;
++    if (said++ < 8u) VK_LOG("engine: a %ux%u half-float target is blended into: RGBA8 from here on\n", o->w, o->h);
++}
++
+ static void vk_eng_draw_body(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
+                              u32 stride, const u32* indices, u32 index_count)
+ {
+@@ -6193,6 +6691,11 @@ static void vk_eng_draw_body(void* user, rsx_topology topology, const void* vert
      if (topology < RSX_TOPOLOGY_POINTS || topology > RSX_TOPOLOGY_TRIANGLE_STRIP) { s_draw_skip = "topology"; return; }
      vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
      if (!P->used || stride != P->stride) { s_draw_skip = "stride"; return; }
++    if (P->rs.blend_enable && s_eng_bound.nrt == 1 && vk_fp16_narrow()) {   /* journey360 (round 10) */
++        const vk_eng_obj* t = vk_eng_get(s_eng_bound.rt[0], VK_ENG_COLOR);
++        if (t && !t->narrow && t->fmt == VK_FORMAT_R16G16B16A16_SFLOAT) vk_hdr_narrow_now(s_eng_bound.rt[0]);
++    }
 +    P = vk_hdr_pipe(P);   /* journey360: the twin for narrowed targets sampled */
      /* hw24: a target this draw samples that has a clear held (vk_eng_clear_color) is cleared first, in command order:
       * before anything of this draw is recorded, as the clear may end the open pass and the batch. */
      for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++)
-@@ -6556,6 +6999,7 @@ static int vk_eng_draw_native(void* user, rsx_topology topology, const rsx_be_vl
+@@ -6556,6 +7059,7 @@ static int vk_eng_draw_native(void* user, rsx_topology topology, const rsx_be_vl
          return 0;
      vk_eng_pipe* P = &s_epipe[s_e2.pipeline - 1];
      if (!P->used) return 0;
@@ -2442,7 +2709,7 @@ index cbbac65c..779204b8 100644
      const VkPipeline pipe = vk_eng_variant_nl(P, (u32)topology - 1u, nl);
      if (!pipe) { s_nat_refused++; return 0; }
      s_nat = nl; s_nat_st = streams; s_nat_pipe = pipe;
-@@ -6820,7 +7264,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
+@@ -6820,7 +7324,10 @@ static int vk_init_all(u32 width, u32 height, const char* title)
      if (vk_create_image(&s_vk.depth, s_vk.depth_format, s_vk.width, s_vk.height,
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, s_vk.depth_aspect)) return -1;
@@ -2900,7 +3167,7 @@ index 07df8216..46299950 100644
      ps3_hle_register_ctx(0x9F951810u, "cellFsAioFinish", cellFsAioFinish);
      ps3_hle_register_ctx(0xC1C507E7u, "cellFsAioRead",   cellFsAioRead);
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index a95827ee..e9fa6833 100644
+index a95827ee..9c6df10c 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,7 @@
@@ -2911,7 +3178,7 @@ index a95827ee..e9fa6833 100644
  #include <stdio.h>
  #include <stdlib.h>
  #include <setjmp.h>
-@@ -183,6 +184,73 @@ void (*g_spu_put_hook)(uint32_t ea, uint32_t size) = 0;
+@@ -183,6 +184,76 @@ void (*g_spu_put_hook)(uint32_t ea, uint32_t size) = 0;
  void (*g_spu_put_pre_hook)(uint32_t ea, uint32_t size) = 0;
  uint32_t g_vm_wt_lo, g_vm_wt_hi;
  
@@ -2960,7 +3227,10 @@ index a95827ee..e9fa6833 100644
 +}
 +void spu_dma_census_note_id(int image_id, int put, uint32_t ea, uint32_t size)
 +{
-+    if (g_spu_dma_census < 0) { const char* e = getenv("J360_DMA_CENSUS"); g_spu_dma_census = e ? atoi(e) : 0; }
++    {   /* journey360 (round 10): console/platform/j360_jobrec.c, a job's transfers kept (-2: the hooks on for it alone) */
++        extern void (*g_j360_job_touch)(int put, uint32_t ea, uint32_t size) __attribute__((weak));
++        if (&g_j360_job_touch && g_j360_job_touch) g_j360_job_touch(put, ea, size); }
++    if (g_spu_dma_census == -1) { const char* e = getenv("J360_DMA_CENSUS"); g_spu_dma_census = e ? atoi(e) : 0; }
 +    if (g_spu_dma_census <= 0) return;
 +    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 +    pthread_mutex_lock(&mu);
@@ -2985,7 +3255,7 @@ index a95827ee..e9fa6833 100644
  void spu_halt(spu_context* ctx)
  {
      /* Register/context dump at halt-asserts: the WWS job's parameter guard
-@@ -770,6 +838,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+@@ -770,6 +841,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
                        cmd == MFC_PUTLLC_CMD ? "PUTLLC" : "PUTLLUC",
                        ctx->image_id, (uint32_t)ctx->pc, ea);
        } }
@@ -2993,7 +3263,7 @@ index a95827ee..e9fa6833 100644
      switch (cmd) {
      case MFC_GETLLAR_CMD:
          /* Lockstep tick: a guest GETLLAR..PUTLLC poll loop is intra-function
-@@ -1954,12 +2023,39 @@ static spu_lifted_fn spu_lifted_lookup_full(const spu_context* ctx, uint32_t lsa
+@@ -1954,12 +2026,39 @@ static spu_lifted_fn spu_lifted_lookup_full(const spu_context* ctx, uint32_t lsa
              if (f) {
                  ((spu_context*)ctx)->reloc_delta = (int32_t)(ctx->resident_code[slot].lsa - canon);
                  if (reloc) *reloc = 1;
@@ -3034,7 +3304,7 @@ index a95827ee..e9fa6833 100644
      if (!fn) fn = spu_lookup_memoized(lsa, ctx->image_id);
      return (spu_lifted_fn)fn;
  }
-@@ -2414,6 +2510,21 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+@@ -2414,6 +2513,21 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
          int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
                               : (o->src_ea == ea);
          if (hit) {
@@ -3056,7 +3326,7 @@ index a95827ee..e9fa6833 100644
              if (o->span) {
                  if (lsa + o->span > SPU_LS_SIZE) return;
                  /* Verified code was lifted for one load address. */
-@@ -2465,6 +2576,39 @@ int spu_overlay_match_sig(const uint8_t hdr[16])
+@@ -2465,6 +2579,39 @@ int spu_overlay_match_sig(const uint8_t hdr[16])
      return 0;
  }
  
@@ -3096,7 +3366,7 @@ index a95827ee..e9fa6833 100644
  /* HLE of the taskset Policy Module's task-syscall entry (LS 0xA70). A SPURS task
   * (e.g. the cri_mpv task, image 22) reads syscallAddr from its SpursTasksetContext
   * (LS 0x27C4) and branches to it to perform a task syscall (EXIT/YIELD/WAIT/POLL).
-@@ -3050,6 +3194,9 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3050,6 +3197,9 @@ void spu_indirect_branch(spu_context* ctx)
          if (!ti && !ctx->resident_task) ti = spu_taskset_task_image(ctx->pc);
          if (ti) ctx->resident_task = ti;
      }
@@ -3106,7 +3376,7 @@ index a95827ee..e9fa6833 100644
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
      /* The job returned through the link register we planted: it is finished.
-@@ -3598,8 +3745,11 @@ void spu_trace_pc(spu_context* ctx, uint32_t pc)
+@@ -3598,8 +3748,11 @@ void spu_trace_pc(spu_context* ctx, uint32_t pc)
   * lean way's checks (mfc_lean_fits, mfc_lean_put); anything else, or anything those turn down, goes the long way as
   * before. DMA mode 1 only (spu_dma.h); F360_LEAN_CH=0: off.
   * ===========================================================================*/
@@ -3118,7 +3388,7 @@ index a95827ee..e9fa6833 100644
      int on = spu_dma_mode() >= 0;
      const char* e = getenv("F360_LEAN_CH");
      if (e && *e == '0') on = 0;
-@@ -3663,6 +3813,9 @@ static inline int spu_lean_lines_reserved(uint32_t ea, uint32_t size)
+@@ -3663,6 +3816,9 @@ static inline int spu_lean_lines_reserved(uint32_t ea, uint32_t size)
  /* mfc_lean_put's copy, after its check: a line reserved since loses its reservation, as the long way's */
  static inline void spu_lean_put_copy(spu_context* ctx, uint32_t lsa, uint32_t ea, uint32_t size)
  {
@@ -3128,7 +3398,7 @@ index a95827ee..e9fa6833 100644
      if (g_spu_put_pre_hook) g_spu_put_pre_hook(ea, size);   /* hw56 */
      memcpy(vm_base + ea, &ctx->ls[lsa], size);
      const uint32_t a0 = ea & ~127u, a1 = (ea + size - 1u) & ~127u;
-@@ -3710,7 +3863,7 @@ static int spu_lean_list(spu_context* ctx, mfc_engine* eng, uint32_t cmd, uint32
+@@ -3710,7 +3866,7 @@ static int spu_lean_list(spu_context* ctx, mfc_engine* eng, uint32_t cmd, uint32
          const uint32_t sz = spu_ls_read32(ctx, el) & 0x7FFFu, eal = spu_ls_read32(ctx, el + 4u);
          if (!sz) continue;
          const uint32_t tl = (d & ~15u) | (eal & 15u);
@@ -3137,7 +3407,7 @@ index a95827ee..e9fa6833 100644
          else spu_lean_put_copy(ctx, tl, eal, sz);
          d = (d & ~15u) + ((sz + 15u) & ~15u);
      }
-@@ -3774,7 +3927,7 @@ static int spu_lean_wrch(spu_context* ctx, uint32_t channel, uint32_t v)
+@@ -3774,7 +3930,7 @@ static int spu_lean_wrch(spu_context* ctx, uint32_t channel, uint32_t v)
          else if (!spu_lean_fresh(ctx, ea, lsa)) why = LD_REPEAT;
          done = why < 0;
          if (done) {
@@ -3381,6 +3651,206 @@ index 6d1815d0..6985ab34 100644
      { static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
  #define s_last_ea  t_rep.last_ea
  #define s_last_lsa t_rep.last_lsa
+diff --git a/runtime/spu/spu_helpers_vmx.h b/runtime/spu/spu_helpers_vmx.h
+index 002ffc47..81c16fbd 100644
+--- a/runtime/spu/spu_helpers_vmx.h
++++ b/runtime/spu/spu_helpers_vmx.h
+@@ -55,8 +55,19 @@ typedef __vector float          spu_vf;
+ SPU_VI u128 spu__vr(spu_vu32 v) { u128 r; r._v = v; return r; }
+ SPU_VI spu_vu8 spu__v8(u128 a) { return (spu_vu8)a._v; }
+ SPU_VI spu_vu16 spu__v16(u128 a) { return (spu_vu16)a._v; }
++/* journey360 (round 10): one element in every element. Not vec_splat, nor __builtin_shuffle: GCC folds both to an element
++ * extract and a splat of that scalar, which without direct moves goes through the stack twice (stvx, lbz, stb, lvebx: two
++ * load-hit-stores, ~100 cycles on the Xenon) wherever a later pass does not join them again. */
++#define SPU__VSPLT(name, T, ins) \
++    SPU_VI T name##_(spu_vu32 v, const int n) { T r; __asm__(ins " %0,%1,%2" : "=v"(r) : "v"(v), "i"(n)); return r; }
++SPU__VSPLT(spu__splat8, spu_vu8, "vspltb")
++SPU__VSPLT(spu__splat16, spu_vu16, "vsplth")
++SPU__VSPLT(spu__splat32, spu_vu32, "vspltw")
++#define spu__splat8(v, n)  spu__splat8_((spu_vu32)(v), (n))
++#define spu__splat16(v, n) spu__splat16_((spu_vu32)(v), (n))
++#define spu__splat32(v, n) spu__splat32_((spu_vu32)(v), (n))
+ /* the low byte of the preferred word (SPU byte 3) in every byte, without leaving the vector registers */
+-SPU_VI spu_vu8 spu__vpb(u128 b) { return vec_splat((spu_vu8)b._v, 3); }
++SPU_VI spu_vu8 spu__vpb(u128 b) { return spu__splat8(b._v, 3); }
+ 
+ /* vsldoi with a shift known only after inlining: the switch folds to one instruction for a constant n. */
+ SPU_VI spu_vu8 spu__sld(spu_vu8 a, spu_vu8 b, int n)
+@@ -366,7 +377,7 @@ SPU_VI u128 spu_vmx_xswd(u128 a)
+ SPU_VI u128 spu_vmx_fsm(u128 a)
+ {
+     const spu_vu32 m = (spu_vu32){ 8u, 4u, 2u, 1u };
+-    return spu__vr((spu_vu32)vec_cmpeq(vec_and(vec_splat(a._v, 0), m), m));
++    return spu__vr((spu_vu32)vec_cmpeq(vec_and(spu__splat32(a._v, 0), m), m));
+ }
+ SPU_VI u128 spu_vmx_gb(u128 a)
+ {
+@@ -403,12 +414,12 @@ SPU_VI u128 spu_vmx_cntb(u128 a)
+ #define SPU__CTL_BASE ((spu_vu32){ 0x10111213u, 0x14151617u, 0x18191A1Bu, 0x1C1D1E1Fu })
+ SPU_VI u128 spu__vcbd(spu_vu32 p)                         /* p: the address in every word */
+ {
+-    const spu_vu8 pos = vec_and(vec_splat((spu_vu8)p, 3), SPU_V8(15u));
++    const spu_vu8 pos = vec_and(spu__splat8(p, 3), SPU_V8(15u));
+     return spu__vr((spu_vu32)vec_sel((spu_vu8)SPU__CTL_BASE, SPU_V8(0x03u), (spu_vu8)vec_cmpeq(pos, SPU_VIOTA)));
+ }
+ SPU_VI u128 spu__vchd(spu_vu32 p)
+ {
+-    const spu_vu16 h = vec_splat((spu_vu16)vec_and(vec_sr(p, SPU_V32(1u)), SPU_V32(7u)), 1);
++    const spu_vu16 h = spu__splat16(vec_and(vec_sr(p, SPU_V32(1u)), SPU_V32(7u)), 1);
+     const spu_vu16 m = (spu_vu16)vec_cmpeq(h, ((spu_vu16){ 0, 1, 2, 3, 4, 5, 6, 7 }));
+     return spu__vr((spu_vu32)vec_sel((spu_vu16)SPU__CTL_BASE, SPU_V16(0x0203u), m));
+ }
+@@ -423,8 +434,8 @@ SPU_VI u128 spu__vcdd(spu_vu32 p)
+     return spu__vr(vec_sel(SPU__CTL_BASE, ((spu_vu32){ 0x00010203u, 0x04050607u, 0x00010203u, 0x04050607u }),
+                            (spu_vu32)vec_cmpeq(d, ((spu_vu32){ 0u, 0u, 1u, 1u }))));
+ }
+-SPU_VI spu_vu32 spu__vaddr(u128 a, int i7) { return vec_add(vec_splat(a._v, 0), SPU_V32((uint32_t)i7)); }
+-SPU_VI spu_vu32 spu__vaddrx(u128 a, u128 b) { return vec_splat(vec_add(a._v, b._v), 0); }
++SPU_VI spu_vu32 spu__vaddr(u128 a, int i7) { return vec_add(spu__splat32(a._v, 0), SPU_V32((uint32_t)i7)); }
++SPU_VI spu_vu32 spu__vaddrx(u128 a, u128 b) { return spu__splat32(vec_add(a._v, b._v), 0); }
+ SPU_VI u128 spu_vmx_cbd(u128 a, int i7)  { return spu__vcbd(spu__vaddr(a, i7)); }
+ SPU_VI u128 spu_vmx_chd(u128 a, int i7)  { return spu__vchd(spu__vaddr(a, i7)); }
+ SPU_VI u128 spu_vmx_cwd(u128 a, int i7)  { return spu__vcwd(spu__vaddr(a, i7)); }
+@@ -729,6 +740,112 @@ SPU_VI u128 spu_vmx_frds(u128 a)
+     return r;
+ }
+ 
++/* ---- journey360 (round 10): the forms that were missing ----
++ * Journey's eighth console boot drew its title at ~8 s a frame: avgb, absdb, gbb, gbh, fsmb, fsmh, clz, the quadword
++ * bit rotates and the four int/float conversions still ran their scalar references there, 16 bytes or 4 lanes at a
++ * time through the stack. SandTextureBlit (EBOOT 0x5D3100) spent ~200 ms a job in 162 avgb, 90 gbb and 90 fsmb. */
++SPU_VI u128 spu_vmx_avgb(u128 a, u128 b)  { return spu__vr((spu_vu32)vec_avg(spu__v8(a), spu__v8(b))); }
++SPU_VI u128 spu_vmx_absdb(u128 a, u128 b)
++{
++    return spu__vr((spu_vu32)vec_sub(vec_max(spu__v8(a), spu__v8(b)), vec_min(spu__v8(a), spu__v8(b))));
++}
++#define SPU__BITS8 ((spu_vu8){ 128, 64, 32, 16, 8, 4, 2, 1, 128, 64, 32, 16, 8, 4, 2, 1 })
++SPU_VI u128 spu_vmx_gbb(u128 a)            /* byte i's low bit to bit 15 - i of the preferred word */
++{
++    spu_vu8 t = vec_sl(vec_and(spu__v8(a), SPU_V8(1)), ((spu_vu8){ 7, 6, 5, 4, 3, 2, 1, 0, 7, 6, 5, 4, 3, 2, 1, 0 }));
++    t = vec_or(t, vec_sld(t, t, 4));
++    t = vec_or(t, vec_sld(t, t, 2));
++    t = vec_or(t, vec_sld(t, t, 1));      /* byte 0: bytes 0-7's bits, byte 8: bytes 8-15's */
++    return spu__vr((spu_vu32)vec_perm(t, (spu_vu8)SPU_VZERO,
++                                      ((spu_vu8){ 16, 16, 0, 8, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16 })));
++}
++SPU_VI u128 spu_vmx_gbh(u128 a)            /* halfword i's low bit to bit 7 - i */
++{
++    spu_vu16 t = vec_sl(vec_and(spu__v16(a), SPU_V16(1)), ((spu_vu16){ 7, 6, 5, 4, 3, 2, 1, 0 }));
++    t = vec_or(t, vec_sld(t, t, 8));
++    t = vec_or(t, vec_sld(t, t, 4));
++    t = vec_or(t, vec_sld(t, t, 2));
++    return spu__vr(vec_and((spu_vu32)t, ((spu_vu32){ 0xFFu, 0u, 0u, 0u })));
++}
++SPU_VI u128 spu_vmx_fsmb(u128 a)
++{
++    const spu_vu8 w = SPU__BITS8;
++    const spu_vu8 t = vec_perm(spu__v8(a), spu__v8(a), ((spu_vu8){ 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3 }));
++    return spu__vr((spu_vu32)vec_cmpeq(vec_and(t, w), w));
++}
++SPU_VI u128 spu_vmx_fsmh(u128 a)
++{
++    const spu_vu16 w = (spu_vu16){ 128, 64, 32, 16, 8, 4, 2, 1 };
++    return spu__vr((spu_vu32)vec_cmpeq(vec_and(spu__splat16(spu__v16(a), 1), w), w));
++}
++/* fsmb(gbb(a)): each byte all ones where its low bit is set (tools/xsdk/spu_peephole.py pairs them) */
++SPU_VI u128 spu_lsb_mask(u128 a)
++{
++    const spu_vu8 one = SPU_V8(1);
++    return spu__vr((spu_vu32)vec_cmpeq(vec_and(spu__v8(a), one), one));
++}
++/* a & ~(a >> 1) keeps the top set bit and clears the one below it: the conversion can't round up to the next power */
++SPU_VI u128 spu_vmx_clz(u128 a)
++{
++    const spu_vu32 t = vec_andc(a._v, vec_sr(a._v, SPU_V32(1u)));
++    const spu_vu32 e = vec_sr((spu_vu32)vec_ctf(t, 0), vec_add(SPU_V32(12u), SPU_V32(11u)));
++    return spu__vr(vec_min(vec_sub(SPU_V32(158u), e), SPU_V32(32u)));
++}
++SPU_VI spu_vu8 spu__rotqbits(spu_vu8 a, spu_vu8 n)   /* n (0-7) in every byte */
++{
++    const spu_vu8 up = vec_sl(a, n), next = vec_sld(a, a, 1);
++    return vec_or(up, vec_sr(vec_sr(next, vec_sub(SPU_V8(7), n)), SPU_V8(1)));
++}
++SPU_VI u128 spu_vmx_rotqbii(u128 a, int sh) { return spu__vr((spu_vu32)spu__rotqbits(spu__v8(a), SPU_V8((uint8_t)(sh & 7)))); }
++SPU_VI u128 spu_vmx_rotqbi(u128 a, u128 b)
++{
++    return spu__vr((spu_vu32)spu__rotqbits(spu__v8(a), vec_and(spu__vpb(b), SPU_V8(7))));
++}
++/* The conversions for the approximate floats: one instruction for the scales it takes (0-31), rounded to nearest where
++ * the SPU truncates (integers past 2^24 only); a NaN pattern (extended range on the SPU) converts to 0, not the limit. */
++#define SPU__CT32(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7) M(8) M(9) M(10) M(11) M(12) M(13) M(14) M(15) M(16) \
++    M(17) M(18) M(19) M(20) M(21) M(22) M(23) M(24) M(25) M(26) M(27) M(28) M(29) M(30) M(31)
++#define SPU__CTM(n) case n: return vec_ctf(v, n);
++SPU_VI spu_vf spu__ctfs(spu_vs32 v, int n) { switch (n) { SPU__CT32(SPU__CTM) default: return vec_ctf(v, 0); } }
++SPU_VI spu_vf spu__ctfu(spu_vu32 v, int n) { switch (n) { SPU__CT32(SPU__CTM) default: return vec_ctf(v, 0); } }
++#undef SPU__CTM
++#define SPU__CTM(n) case n: return vec_cts(v, n);
++SPU_VI spu_vs32 spu__cts(spu_vf v, int n) { switch (n) { SPU__CT32(SPU__CTM) default: return vec_cts(v, 0); } }
++#undef SPU__CTM
++#define SPU__CTM(n) case n: return vec_ctu(v, n);
++SPU_VI spu_vu32 spu__ctu(spu_vf v, int n) { switch (n) { SPU__CT32(SPU__CTM) default: return vec_ctu(v, 0); } }
++#undef SPU__CTM
++#undef SPU__CT32
++SPU_VI spu_vf spu__v2n(int n) { return (spu_vf)SPU_V32((uint32_t)(127 + n) << 23); }   /* 2^n, -126 to 127 */
++SPU_VI u128 spu_vmxa_csflt(u128 a, int i8)
++{
++    const int n = 155 - (i8 & 0xFF);
++    if (n >= 0 && n <= 31) return spu__vr((spu_vu32)spu__ctfs((spu_vs32)a._v, n));
++    if (n < -100 || n > 126) return spu_csflt_ref(a, i8);
++    return spu__vr((spu_vu32)vec_madd(vec_ctf((spu_vs32)a._v, 0), spu__v2n(-n), (spu_vf)SPU_VZERO));
++}
++SPU_VI u128 spu_vmxa_cuflt(u128 a, int i8)
++{
++    const int n = 155 - (i8 & 0xFF);
++    if (n >= 0 && n <= 31) return spu__vr((spu_vu32)spu__ctfu(a._v, n));
++    if (n < -100 || n > 126) return spu_cuflt_ref(a, i8);
++    return spu__vr((spu_vu32)vec_madd(vec_ctf(a._v, 0), spu__v2n(-n), (spu_vf)SPU_VZERO));
++}
++SPU_VI u128 spu_vmxa_cflts(u128 a, int i8)
++{
++    const int n = 173 - (i8 & 0xFF);
++    if (n >= 0 && n <= 31) return spu__vr((spu_vu32)spu__cts((spu_vf)a._v, n));
++    if (n < -100 || n > 126) return spu_cflts_ref(a, i8);
++    return spu__vr((spu_vu32)vec_cts(vec_madd((spu_vf)a._v, spu__v2n(n), (spu_vf)SPU_VZERO), 0));
++}
++SPU_VI u128 spu_vmxa_cfltu(u128 a, int i8)
++{
++    const int n = 173 - (i8 & 0xFF);
++    if (n >= 0 && n <= 31) return spu__vr(spu__ctu((spu_vf)a._v, n));
++    if (n < -100 || n > 126) return spu_cfltu_ref(a, i8);
++    return spu__vr(vec_ctu(vec_madd((spu_vf)a._v, spu__v2n(n), (spu_vf)SPU_VZERO), 0));
++}
++
+ /* ---- the lifted code's names ---- */
+ #if !defined(SPU_VMX_NO_REDIRECT)
+ #if !defined(SPU_SCALAR_DOUBLE)   /* forever360 (hw35): the double forms above */
+@@ -852,6 +969,15 @@ SPU_VI u128 spu_vmx_frds(u128 a)
+ #define spu_orx     spu_vmx_orx
+ #define spu_sumb    spu_vmx_sumb
+ #define spu_cntb    spu_vmx_cntb
++#define spu_avgb    spu_vmx_avgb
++#define spu_absdb   spu_vmx_absdb
++#define spu_gbb     spu_vmx_gbb
++#define spu_gbh     spu_vmx_gbh
++#define spu_fsmb    spu_vmx_fsmb
++#define spu_fsmh    spu_vmx_fsmh
++#define spu_clz     spu_vmx_clz
++#define spu_rotqbii spu_vmx_rotqbii
++#define spu_rotqbi  spu_vmx_rotqbi
+ #define spu_cbd     spu_vmx_cbd
+ #define spu_chd     spu_vmx_chd
+ #define spu_cwd     spu_vmx_cwd
+@@ -874,6 +1000,10 @@ SPU_VI u128 spu_vmx_frds(u128 a)
+ #define spu_fi      spu_vmxa_fi
+ #define spu_frest   spu_vmxa_frest
+ #define spu_frsqest spu_vmxa_frsqest
++#define spu_csflt   spu_vmxa_csflt
++#define spu_cuflt   spu_vmxa_cuflt
++#define spu_cflts   spu_vmxa_cflts
++#define spu_cfltu   spu_vmxa_cfltu
+ #else
+ #define spu_fa      spu_vmx_fa
+ #define spu_fs      spu_vmx_fs
 diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
 index 6d63141f..0d16e4c3 100644
 --- a/runtime/spu/spu_interp.c
@@ -3521,7 +3991,7 @@ index 09c982f9..2345acd6 100644
  spu_lifted_entry_fn spu_workload_find(uint64_t fingerprint);
  
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 9d215b86..8c9ce53a 100644
+index 9d215b86..fe2fca2e 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -133,6 +133,42 @@ const uint8_t* spurs_job_ls_for_handle(uint32_t handle)
@@ -3721,6 +4191,26 @@ index 9d215b86..8c9ce53a 100644
      ctxp->tramp_slot = 0;
      { extern void spu_dma_job_end(spu_context* ctx); spu_dma_job_end(ctxp); }
  #if defined(F360_CONSOLE)
+@@ -517,7 +642,19 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+         if (s_tl_runner < 0) s_tl_runner = __atomic_fetch_add(&s_tl_runners, 1, __ATOMIC_RELAXED);
+         f360_tl(F360_TL_JOB0, (uint32_t)s_tl_runner, (uint32_t)image_id, 0);
+     }
++#if defined(F360_CONSOLE) && !defined(F360_XSDK)
++    /* journey360 (round 10): the test host's job recorder (console/platform/j360_jobrec.c, J360_JOB_REC) */
++    extern int g_j360_jobrec __attribute__((weak));
++    extern void j360_jobrec_begin(int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) __attribute__((weak));
++    extern void j360_jobrec_end(void) __attribute__((weak));
++    const int rec = &g_j360_jobrec && g_j360_jobrec;
++    if (rec) j360_jobrec_begin(image_id, job_ea, job_desc_size, (uint32_t)(g64(job_ea + JH_EA_BINARY) & ~7ull),
++                               (uint32_t)g16(job_ea + JH_SIZE_BINARY) << 4, g_spurs_job_spu_num);
++#endif
+     int r = spu_run_spurs_job_once(entry, image_id, job_ea, job_desc_size);
++#if defined(F360_CONSOLE) && !defined(F360_XSDK)
++    if (rec) j360_jobrec_end();
++#endif
+     if (g_f360_tl.armed && s_tl_runner >= 0) f360_tl(F360_TL_JOB1, (uint32_t)s_tl_runner, (uint32_t)image_id, 0);
+     { extern void spurs_note_job_end(int image); spurs_note_job_end(image_id); }   /* hw68: cellSpurs.c's clock */
+     if (!s_job_asserted) return r;
 diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
 index 818450aa..547b75a6 100644
 --- a/runtime/syscalls/lv2_register.c

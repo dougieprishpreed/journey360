@@ -4,6 +4,117 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
+## Round 10 (2026-12-30): the SPU jobs' cost, and a copy the CPU made
+
+Boot 8 (cf9fbb7) sat on black after the logos because it drew about one frame every 8 s: the main thread waited for SPU
+jobs (~15 s of job time a frame), and one worker shared hardware thread 5 with an always-busy sound engine thread
+(what keeps it busy is not identified). The pager worked on hardware.
+
+A title frame's jobs by the model (tools/jobcost, one hardware thread with its core to itself):
+
+| | model ms a frame |
+|---|---|
+| boot 8's code | 3051 |
+| fast VMX forms of the missing SPU operations, spu_peephole.py | 1052 |
+| the scalar pass, spu_scalar.py | 620 |
+| splats that stay in the vector registers | **590** |
+
+Calibration from boot 8: normal console threads took ~2x the model's ms. 590 x 2 over five workers is ~240 ms a frame:
+**about 4 frames a second from the jobs alone, not playable yet**. Full speed needs ~80 model ms. Nothing here has run on
+the console.
+
+- **The scalar pass** (tools/xsdk/spu_scalar.py; J360_SPU_SCALAR, ON). SPU code does its scalar maths in lane 0 of vector
+  registers. Lifted literally, every address, compare and single float crosses between the Xenon's register files
+  through memory (a load-hit-store, ~51 cycles). The pass puts each promoted function in SSA form, works out which lanes
+  are needed and as what, and writes addresses, conditions and integers as GPR code, single floats as FPR code, whole
+  vectors as VMX. Constants come from the image's ELF where the job never writes them (work/spu_jobs/images); a quad that
+  is all zero there is taken for a variable (image 46 went wrong by 2% before that rule).
+  - `J360_SPU_KCHECK=ON tools/xsdk/build_console.sh linux64`: `[spu] KCHECK` lines when an assumed constant differs at run
+    time. Not for the console.
+  - Its input is prepared by tools/xsdk/prepare_jobs.sh (every register promoted, then the peephole). promote_jobs.sh's
+    size rule no longer applies to the jjob_* images.
+- **Splats** (spu_helpers_vmx.h, spu__splat8/16/32). GCC folds `vec_splat(v, n)`, and a constant `__builtin_shuffle` too,
+  into "extract the element, splat the scalar". Without direct moves that is stvx, lbz, stb, lvebx: two load-hit-stores.
+  They are inline `vspltb/h/w` now. **Applies to every xSDK port with VMX code.**
+- **The renderer's 0.6 s a frame** ("draw: texture binds" in boot 8's log). Not the binds: Journey samples the target it
+  draws into, the backend copies it each time (vk_eng_color_snapshot), and vulkan4xenon did whole-level
+  vkCmdCopyImage on the CPU, reading write-combined memory at 20-40 MB/s (3.7 MB a copy). patches-v4x/0003 draws them on
+  the GPU where the format allows (RGBA8, which the narrowed targets are), as it already did parts of a level. The log
+  says `image copies of a level's texels drawn by the GPU` once. The PC replay does not run vulkan4xenon: **only compiled**.
+- **New job pool** (cellSpurs.c, SPURS_JC_PARALLEL=1): 5 workers, none on hardware thread 5.
+- **A half-float glow target** becomes RGBA8 when it is blended into (rsx_vulkan_backend.c, vk_hdr_narrow_now): the console
+  refused those draws. Replay rm5 against rm4, frames 680-1080: largest difference 12.
+- **tools/jobcost** (its README): records jobs from the running game, replays them alone, checks their output and costs
+  them. How this round was measured.
+
+Tried and left out:
+- spu_sched.py (statements ordered against load-hit-stores): 2-21% slower. Removed.
+- A faster DMA copy (dcbt + dcbzl): forever360 measured one slower than memcpy on the console (spu_dma.h), and boot 8's
+  own counters give all DMA a few ms of worker time per 10 s. The model shows it far too dear: it knows no prefetch.
+- Skipping jobs whose inputs did not change (J360_JOB_CENSUS): only ~22% of the title's cost.
+
+Where the 590 ms are (model ms a frame): 38 SandTextureBlit 74, 8 DuneAddFluidLoose 50, 19 DuneGenIdxs 45, 26 SampleEnvColor
+37, 1 BlendLodNorms 36, 18 GenHmTex 36, 23 GenTex 34, 24 GenVerts 22, 30 FluidSim 20, 5 ClothRelax 20, 21 GenNorms 18, 16
+BlurAo 18, 27 DuneSim 17, 41 Relax 16; the other 27 together 147.
+
+**Next, in order:** (1) read this build's console log: `[jobprof]` ms per image against the model, the frame rate, the
+V4X line above. (2) Hand-written VMX for the biggest images: 38 SandTextureBlit's blend loop (sub-pixel avgb filter, 4
+bits an axis: fewer would do), 8 DuneAddFluidLoose's bilinear resample of an 88-wide int16 field onto the 64x64 grid, 19
+DuneGenIdxs, 18 DuneGenHmTex, 26, 1, 23. Most of what is left in them is values that must cross register files, which only
+a whole-loop rewrite avoids. (3) Fewer or smaller cosmetic jobs (sand texture, fluid, dune blur) at the console's frame
+rate; the PS3 spends ~100 ms of SPU time a frame, more than three Xenon cores have. (4) The instruction cache: 20-33% of
+the small jobs' cost is cold code, a job at a time.
+
+Job names (image = the Nth of the sorted jjob_* folders): 1 BlendLodNorms, 2 ClothCompact, 3 ClothOcclusionCube,
+4 ClothPrep, 5 ClothRelax, 6 ClothRender, 7 DuneAddFluid, 8 DuneAddFluidLoose, 9 AddPattern, 10 AddPosDiffs, 11-13
+BlendBorder Ao/Norms/Pos, 14 BlendLodAo, 15 BlendLodPos, 16 BlurAo, 17 GenAo, 18 GenHmTex, 19 GenIdxs, 20 GenLinBuff,
+21 GenNorms, 22 GenOffsets, 23 GenTex, 24 GenVerts, 25 LoadCell, 26 SampleEnvColor, 27 DuneSim, 28 StampCell, 29
+FluidBspline, 30 FluidSim, 31-37 particles and ribbons, 38 SandTextureBlit, 39 CubeMap, 40 Mip, 41 Relax, 42 Sort, 43
+SrcGen, 44 Update, 48 VoxelUpdate.
+
+### Checked before staging (2026-12-30): candidate C3F8A38C, for the ninth boot
+
+- **Recorded jobs, replayed alone** (tools/jobcost, title.rec and play.rec): 209 jobs. 181 write the same bytes. 23, 29, 36
+  and most of 5's differences are there with the code from before the pass too: these jobs write out local store left by
+  the job before, which a replay alone doesn't have. The rest is float rounding: 27 (5e-13), 41 (1e-7), 9 (7e-9), part of 5.
+- **`J360_SPU_KCHECK` build:** no assumed constant differed, in both recordings and in the whole of run167.
+- **The SPU helpers** (tools/spu_vmx_test/run.sh): 900,000 checks, 0 failed.
+- **Test host at 246 MB** (run167, the KCHECK build): title load, START at flip 740, the intro to flip 1190, where I stopped it (30 minutes). No fault, assertion, stuck chain
+  or KCHECK line; 4,215 blocks packed, 1,751 back, 0 waits, 0 bad, 26.8 MB free at the least.
+- **Its frames** (recorded, replayed in Xenos mode, looked at): replay rm6, 680 to 1120, side by side with rm5's to 1080. Same title, white
+  fade, dunes, focus and shadows. rm5 has thin dark lines and pale dots across the dunes that rm6 lacks (cause not looked
+  into). rm5's 1120 and 1160 are a colour gradient only because its capture stopped recording memory at flip 1100;
+  rm6's 1120 is the two banners in front of the sun. Replays need `PS3RECOMP_VK_XENOS=1 J360_FP16_TARGETS=8
+  J360_SWAP_IMAGES=2`: without them the depth of field blurs everything, which is not the console's picture.
+- **tools/pager_test/run.sh:** all four runs clean.
+- **The console XEX** was built from an empty folder; the scan finds no instruction the Xenon lacks. In the patched Xenia it
+  boots, passes the pager's and write tracker's self-tests, starts the five workers and reaches flip 659, the title's first
+  jobs. Xenia then dies with a host exception in the same guest function as run x11 did (same call path); the eighth boot's
+  build did that there too and went on on the console.
+- **Not checked, the console decides:** speed; the renderer's copy on the GPU (vulkan4xenon patch 0003: neither the PC
+  replay nor Xenia runs it); the job pool's behaviour on the real threads.
+
+WSL is shared (16 GB): run everything through a memory cap (work/lim.sh, a 6 GB cgroup), one game run at a time.
+
+Corrections to the notes below: run155 had not passed run153's flip 1184 when that was written (it later reached 5,301);
+run x11's Xenia crash (0xC0000005) has no known cause; frame 680 of the memory-limited replay was still fading in.
+
+### What is kept, and how to get the rest back (cleaned up 2026-12-30)
+
+- **In the project folder:** game/ (.pkg, .rap); deps/ (ps3recomp with its patches applied, glslang, headers); in work/
+  (never in the repository): elf, loader, prx, ovl, rehost (the decrypted executables and what 360convert makes of them),
+  spu_jobs and spu_elf (the lifted SPU code, job images), shaders (the console's shader pack), console/boot7 and boot8
+  (logs), pager and wsl_*.sh (measuring and debugging scripts), lim.sh, jobcost/*.txt (cost tables), run/run167's log,
+  xenia (the patched executable, its scripts, local-xenia.patch with the source's commit).
+- **In WSL** (/opt/journey360-xsdk, outside the project folder): the builds, the patched deps, the job recordings
+  (jobrec), qemu-plugin and the replay captures. build-linux64 is a J360_SPU_KCHECK build: rebuild it before timing runs.
+- **Deleted from the folder, and how to make it again:**
+  - The unpacked game (work/root_fit), which every test-host run needs as J360_GAME_ROOT: copy the USB's
+    E:\Apps\journey360\disc to work\root_fit and add an empty folder `game`; or run
+    `py -3.13 tools\convert360\360convert.py <.pkg> --out work\stage\journey360 --no-pause` and use its `disc`.
+  - Xenia's source and build (11.5 GB): clone the commit named in work/xenia/local-xenia.patch, apply it, build.
+  - Old replay pictures, logs, one-off edit scripts, earlier copies of the lifted jobs.
+
 ## Round 9 (2026-12-29): guest memory packed while nothing uses it
 
 Resumed 2026-12-29: the PS3 re-host continues (the PC version stays an idea). Boot logs: work/console/boot7.
