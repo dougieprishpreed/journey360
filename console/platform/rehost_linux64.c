@@ -160,7 +160,7 @@ uint32_t pgr_op_ms(void)
 }
 void pgr_op_sleep(unsigned ms) { const struct timespec t = { 0, (long)ms * 1000000L }; nanosleep(&t, NULL); }
 void pgr_op_log(const char* line) { fprintf(stderr, "%s\n", line); }
-void pgr_op_thread(void) { }
+/* pgr_op_thread: platform/j360_sched.c */
 unsigned pgr_op_stats(char* to, unsigned bytes)
 {
     return (unsigned)snprintf(to, bytes, "; the budget %u MB, %.1f MB left at least", s_budget_mb, s_low_kb / 1024.0);

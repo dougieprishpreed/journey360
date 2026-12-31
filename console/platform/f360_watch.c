@@ -129,8 +129,10 @@ static uint32_t flusher(void* context)
     (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, RAISED, NULL);
     f360_watch_register("flusher", 0);
     uint32_t lines = 0;
+    const char* const e = getenv("J360_LOG_MS");   /* journey360: how often, to see the last lines before a crash */
+    const uint32_t every = e ? (uint32_t)atoi(e) : 0u;
     for (;;) {
-        (void)xsdk_thread_sleep(now_ms() - s_t0 < 180000u ? 100 : 1000);
+        (void)xsdk_thread_sleep(every ? every : now_ms() - s_t0 < 180000u ? 100 : 1000);
         const uint32_t now = xsdk_log_lines();
         if (now == lines) continue;
         if (xsdk_log_try_flush()) { lines = now; s_flushes++; }
@@ -245,6 +247,9 @@ static uint32_t watcher(void* context)
                     (unsigned long long)gs.dwords, (unsigned)gs.waits, (unsigned long long)gs.waited_us);
             static char x[512];
             if (rsx_watch_extra) { x[0] = 0; rsx_watch_extra(x, sizeof x); n = put(b, n, sizeof b, "  %s\n", x); }
+            {   extern unsigned j360_sched_text(char* to, unsigned bytes);   /* journey360: the job workers */
+                (void)j360_sched_text(x, sizeof x);
+                n = put(b, n, sizeof b, "  workers %s\n", x); }
             if (f360_spu_watch_extra) {
                 x[0] = 0;
                 f360_spu_watch_extra(x, sizeof x);

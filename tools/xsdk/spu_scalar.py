@@ -55,8 +55,14 @@ static inline __attribute__((always_inline)) float f360_slf(const f360_gt* s, in
 { float v; __asm__("lfs%U1%X1 %0,%1" : "=f"(v) : "m"(((const float*)s)[k])); return v; }
 #define F360_VNZ(g, k) vec_any_ne(spu__splat32((g), (k)), ((__vector unsigned int){ 0, 0, 0, 0 }))
 #define F360_VNZH(g, k) vec_any_ne(spu__splat16((g), 2 * (k) + 1), ((__vector unsigned short){ 0, 0, 0, 0, 0, 0, 0, 0 }))
+#ifdef J360_XENON_EST   /* a test: the estimates no better than the Xenon's (spu_helpers_vmx.h) */
+static inline float f360_cut(float r, uint32_t m) { uint32_t b; memcpy(&b, &r, 4); b &= m; memcpy(&r, &b, 4); return r; }
+static inline float f360_fres(float x) { float r; __asm__("fres %0,%1" : "=f"(r) : "f"(x)); return f360_cut(r, 0xFFFF8000u); }
+static inline float f360_frsq(float x) { double r; __asm__("frsqrte %0,%1" : "=d"(r) : "d"((double)x)); return f360_cut((float)r, 0xFFFC0000u); }
+#else
 static inline __attribute__((always_inline)) float f360_fres(float x) { float r; __asm__("fres %0,%1" : "=f"(r) : "f"(x)); return r; }
 static inline __attribute__((always_inline)) float f360_frsq(float x) { double r; __asm__("frsqrte %0,%1" : "=d"(r) : "d"((double)x)); return (float)r; }
+#endif
 static inline __attribute__((always_inline)) f360_ft f360_trunc(f360_ft x)
 { double r; __asm__("fctidz %0,%1\n\tfcfid %0,%0" : "=&d"(r) : "d"((double)x)); return (f360_ft)r; }
 static inline __attribute__((always_inline)) f360_gt f360_rotv(f360_gt g, uint32_t n)

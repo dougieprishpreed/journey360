@@ -94,6 +94,9 @@ static const char* const k_f360_env_defaults[][2] = {
      * write; the tutorial re-uploads a 1024x1024 texture every ~17 flips (0x00B40400, B8), hw28's ~120 ms each. */
     /* cellGcmSys.c / rsx_draw_engine.c (hw29): the walk's time outside the draws by command, every 600 flips. */
     { "F360_WALK_PROF", "1" },
+#endif
+    /* journey360 (round 11): the job pool and the audio output in every build. They were the console's alone, so round
+     * 10's test runs took the old path, 0 workers and one job at a time, and the pool first ran on the console. */
     /* cellSpurs.c jc_run_list: a JOBLIST's jobs on n worker threads (hardware threads 3-5) and the walker's. hw12's
      * level spent 8.2 s of every 10 s in SPU jobs on the main thread. Off for now: the big-endian test host crashed
      * (exit 139 in job image 4) in 2 of 3 runs with 2 workers, against none of 2 serial runs with the same logging;
@@ -115,6 +118,7 @@ static const char* const k_f360_env_defaults[][2] = {
      * an 8-channel port for the 7.1 it was offered, which the console folds to stereo anyway, and its SPU sound
      * engine processed all eight channels: a whole hardware thread, falling behind (the distorted sound). */
     { "PS3_AUDIO_OUT_CHANNELS", "2" },
+#if defined(F360_XSDK)
     /* rehost_main.c frame_clock: a flip completes when the renderer presents it, not at the next 16 ms vblank tick;
      * hw22's main thread waited 15-26% of its time at the end of each frame for its flip. */
     { "F360_FLIP_AT_PRESENT", "1" },

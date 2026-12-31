@@ -4,6 +4,101 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
+## Round 11 (2026-12-30): boot 9's black screen, one job that never ran again
+
+**Boot 9** (C3F8A38C) sat on black after the logos for five minutes. It was a hang, not slowness. Its watch log: at 41 s
+the fifth job worker finally started, took LoadCell job 0x193EB500 and never finished it ("for 2996 ms" at 44 s, and on);
+every chain, and so the main thread, waited on that job.
+
+**Cause: thread priorities.** On the Xbox 360 a thread gets no time at all while a higher-priority one on the same hardware
+thread can run. Worker 5 (hardware thread 2, priority -2) shared it with the renderer's `frame_clock` (priority 0), which
+polled a whole millisecond at a time and never slept: hardware thread 2 was 61-63% busy with it in boots 7, 8 and 9. The
+worker only started because the renderer once blocked on a pipeline. Boot 8's 10-16 s sand job on hardware thread 5 was
+the same kind of thing. Linux never starves a thread this way, so no PC run could show it.
+
+The fix:
+- **The renderer sleeps when idle** (rehost_main.c): 100 us of polling, then a sleep to the next kernel tick (~1 ms).
+  `F360_IDLE_SPIN=1` is the old loop.
+- **console/platform/j360_sched.c** (both hosts): the one table of which role runs on which hardware thread, and the
+  workers' priorities: -2 only while a job runs, 0 otherwise. Walkers are at 0 too (were -1).
+- **A guard thread** (hardware thread 4, priority +4, every 2 ms) raises a worker to 0 when its job has lasted more than
+  8 ms, or its waking more than 100 ms. It takes no lock and logs nothing: a starved worker may hold either lock. Its
+  figures (`[jobguard]`) are printed by the watch.
+- **Each worker sleeps on its own semaphore** (cellSpurs.c); the shared condition variable is gone. The pool is made once:
+  walkers arriving together could make it three times (15 workers, ids used twice; seen on the PC).
+- **f360_watch.txt has a `workers` line:** each worker's state, for how long, its jobs and how often it was raised.
+
+**The console's scheduling, on the PC:** `J360_HW_SCHED=6` puts the game's threads on CPUs 6-11 under SCHED_RR with the
+console's priorities. `J360_SCHED_SPIN=1` is the old renderer loop, `J360_JOB_GUARD=0` no guard. All with J360_HW_SCHED=6:
+
+| Run | Build | Result |
+|---|---|---|
+| run171old | old loop, no guard | **boot 9's hang**: stops at flip 502, the worker on hardware thread 2 in a LoadCell job |
+| run172spin | old loop, first guard | stops at flip 490: the guard itself waited on a lock (glibc's pthread_setschedparam) |
+| run173spin | old loop, the guard without locks | goes on past it (535 flips when stopped) |
+| run174 | the fix, 246 MB, rough estimates | title, START, the intro; **crashed at flip 1350** (next) |
+| run178 | both fixes, 246 MB | title, START, the intro, **past flip 1350** to 1655 at 1,680 s, where I stopped it; no assertion, no refused DMA |
+
+### A second fault, found by run174: the walker read the next lap's commands
+
+At flip 1350 (2,060 s) dune jobs (images 20, 12, 13) found floats where their parameter blocks should hold addresses;
+image 13 stopped on its assertion and the program crashed. Round 10's build has this too.
+
+Journey's chains loop: GUARD, jobs and SYNCs, one last job, then SYNC, FLUSH, RESET_PC to the GUARD. The last job tells the
+PPU the lap is done, and the PPU may then write the next lap's commands into the same place. Since round 10 a worker runs
+that job while the walker sleeps. When the walker woke late it read on from the old position in a list that was already the
+next lap's, and ran its jobs without waiting at the GUARD, before their parameters were ready. The old serial walker ran the
+last job itself and read on at once.
+
+Now the walker looks for that way back **before** it queues the last job (cellSpurs.c, `jc_lap_end`) and goes straight to the
+GUARD. The test host's switches: `J360_LAP_AHEAD=0` is the old way, `J360_WALK_LATE=<ms>` brings the walker back that much
+late, `J360_JOB_STALE=1` prints `[stale]` lines: a lap's end written over while its walker slept, a queued job whose
+descriptor or inputs changed before it ran, a chain a whole lap behind its guard.
+
+| Run | Walker | Result |
+|---|---|---|
+| run176late | old way, 1.5 s late | the lap's end at 0x19402510 written over with jobs 0x193E7680... during the title load |
+| run177late | looks ahead, 1.5 s late | the same overwrite, passed; no stale job inputs; 578 flips when stopped at ~230 s |
+| run178 | looks ahead, 0.2 s late | 37 overwrites met and passed |
+
+**Test runs must use the console's settings.** SPURS_JOB_WORKERS=5, SPURS_JC_PARALLEL=1 and PS3_AUDIO_OUT_CHANNELS=2 were
+defaults for the console build only (f360_defaults.h), so round 10's PC runs, run167 included, ran with no worker at all, on
+the old serial path. They are every build's defaults now.
+
+Ruled out as the cause, by replaying all 671 jobs of a title load (jobrec/load.rec; tools/jobcost/README.md has the
+switches): the Xenon's rough estimates (no hang; differences of the last bit), and a local store that starts as junk (no
+hang, no halt).
+
+**SampleEnvColor (image 26) uses what an earlier job left in its store.** It keeps line buffers from one row to the next
+(four rows of 0x400 bytes right after its height field) and reads them for the first row before writing them. The original
+SPU code does the same when interpreted (`SPU_JOB_INTERP=26`), so this is not the lift. With zeros or junk there its 64x32
+colours change visibly; after another image 26 job they look right (sand). With five workers, which job came before
+varies. If the console's sand or ambient colour jumps from tile to tile, start there: keep the last image 26 job's line
+buffers and hand them to the next.
+
+Not looked into: image 48's job 0x15989900 writes 39,396 other bytes with a random store, none with 41414141.
+
+Boot 9's job times against the model (ms a job, console/model): image 1 1.93/1.35, 8 4.29/2.68: the console takes ~1.4-1.6x
+the model. That makes round 10's title frame **about 4-5 frames a second; full speed is still far off**, and round 10's
+"Next, in order" is still the list for it.
+
+### Checked before staging (2026-12-31): candidate efb421ab, for the tenth boot
+
+- **run178** (above): PC, the console's memory budget, workers and thread priorities. 11.8 MB of the budget left at the
+  least, 0 bad pager blocks. It ran before the self-test and `J360_LOG_MS` below were added; both are off by default and
+  nothing else changed after it. Its log has a chain waiting 3-4 s once, in the title load: job 0x1595AF80 (binary
+  0x005D6380), one heavy sand job that takes that long under qemu in every run, and ends.
+- **The job pool on the console build's own threads:** `J360_POOL_TEST=<laps>` (j360_env.txt) runs lists of stand-in jobs
+  on two chains before the game starts. In Xenia: 4,000 laps, 110,700 of 110,700 jobs ran, no lap let go early, the guard
+  raising late workers (run p3). On the PC: 41,246 of 41,246, with the renderer's old busy loop too (run180, run181).
+- **tools/pager_test/run.sh:** all four runs ok. **tools/spu_vmx_test/run.sh:** 900,000 checks, 0 failed. The scan finds
+  no vector instruction the Xenon lacks.
+- **Xenia dies before the title's first job** (0xC0000005 at flips 609-643, during the title load), so it never runs the
+  game's own jobs. Not from this round: round 10's code, rebuilt and run the same way (run c1), dies at flip 639 too, and
+  round 10's build went past that point on the console (boot 9). The cause is not known. `J360_LOG_MS=1` writes the log
+  out every millisecond, for the last lines before a crash.
+- **Not checked, the console decides:** the fix under the console's real scheduler, and speed.
+
 ## Round 10 (2026-12-30): the SPU jobs' cost, and a copy the CPU made
 
 Boot 8 (cf9fbb7) sat on black after the logos because it drew about one frame every 8 s: the main thread waited for SPU
@@ -99,15 +194,18 @@ WSL is shared (16 GB): run everything through a memory cap (work/lim.sh, a 6 GB 
 Corrections to the notes below: run155 had not passed run153's flip 1184 when that was written (it later reached 5,301);
 run x11's Xenia crash (0xC0000005) has no known cause; frame 680 of the memory-limited replay was still fading in.
 
-### What is kept, and how to get the rest back (cleaned up 2026-12-30)
+### What is kept, and how to get the rest back (cleaned up 2026-12-31)
 
 - **In the project folder:** game/ (.pkg, .rap); deps/ (ps3recomp with its patches applied, glslang, headers); in work/
   (never in the repository): elf, loader, prx, ovl, rehost (the decrypted executables and what 360convert makes of them),
   spu_jobs and spu_elf (the lifted SPU code, job images), shaders (the console's shader pack), console/boot7 and boot8
-  (logs), pager and wsl_*.sh (measuring and debugging scripts), lim.sh, jobcost/*.txt (cost tables), run/run167's log,
-  xenia (the patched executable, its scripts, local-xenia.patch with the source's commit).
+  (logs), pager and wsl_*.sh (measuring and debugging scripts), lim.sh, jobcost/*.txt (cost tables), the logs of run167,
+  174, 176late, 177late and 178, xenia (the patched executable, its scripts, local-xenia.patch with the source's commit).
+  For a Xenia run: work/xenia/variant.sh, `nm -n -S` of its f360.elf to nm.txt, funcs.py, the disc folder at
+  work/xenia/game/disc, then run_sync.ps1 with `-Extra "--max_stackpoints=4194304"`.
 - **In WSL** (/opt/journey360-xsdk, outside the project folder): the builds, the patched deps, the job recordings
-  (jobrec), qemu-plugin and the replay captures. build-linux64 is a J360_SPU_KCHECK build: rebuild it before timing runs.
+  (jobrec: title and play; load.rec was deleted, J360_JOB_REC makes it again) and qemu-plugin. build-linux64 has the
+  release settings; build-xsdk holds the ELF of the tenth boot's build, for reading its crash addresses.
 - **Deleted from the folder, and how to make it again:**
   - The unpacked game (work/root_fit), which every test-host run needs as J360_GAME_ROOT: copy the USB's
     E:\Apps\journey360\disc to work\root_fit and add an empty folder `game`; or run
@@ -185,6 +283,9 @@ Resumed 2026-12-29: the PS3 re-host continues (the PC version stays an idea). Bo
 | 5 | crash after the logos | vector multiplies the Xenon lacks, in guest code | scalar replacements |
 | 6 | black after the logos | out of memory on the title's first frame | the pager |
 | 7 | crash after the logos | out of memory in the title's load | the pager, graphics memory set aside at boot |
+| 8 | black after the logos, guide slow | about one frame every 8 s: SPU jobs, one worker starved | round 10 |
+| 9 | black after the logos | a job worker starved by the renderer (round 11) | the renderer sleeps, a guard raises late workers |
+| 10 | not run yet: candidate efb421ab | | |
 
 Logs to ask for after a test: default.log, f360_tail.txt, f360_watch.txt.
 

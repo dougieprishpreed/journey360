@@ -315,8 +315,13 @@ static void* frame_clock(void* arg)
     uint64_t next = now_ms(), shown = next;
     extern int cellGcm_fifo_more_after_flip(void);
     extern int cellGcm_fifo_put_moved(void);
-    /* hw41: F360_IDLE_SLEEP=1: the plain millisecond's sleep as before */
-    const int idle_sleep = getenv("F360_IDLE_SLEEP") && *getenv("F360_IDLE_SLEEP") == '1';
+    /* journey360 (round 11): with nothing to do it polls F360_IDLE_POLL_US (default 100) for new commands, then sleeps to
+     * the kernel's next tick (~1 ms). Until then it polled a whole millisecond over and over at the default priority and
+     * never slept, so nothing of a lower priority ever ran on its hardware thread: the job worker there took a job on the
+     * ninth console boot and stood in it for good, and the game with it. F360_IDLE_SPIN=1: as before, for a test. */
+    const int idle_spin = getenv("F360_IDLE_SPIN") && *getenv("F360_IDLE_SPIN") == '1';
+    const char* const poll_us = getenv("F360_IDLE_POLL_US");
+    const uint32_t idle_poll = idle_spin ? 49875u : (poll_us && *poll_us ? (uint32_t)atoi(poll_us) : 100u) * 50u;
     extern volatile unsigned g_rsx_where[2];
     for (;;) {
         /* hw22: 1 ms, from 4. The game's main thread waits at the end of each frame for its last flip
@@ -325,22 +330,22 @@ static void* frame_clock(void* arg)
         /* hw40: not when the last drain stopped at a flip with the next frame's commands already there: the present
          * and the next drain follow at once (each frame waited at least this millisecond). */
         g_rsx_where[0] = 1u;   /* RW_IDLE */
-        /* hw41: or until the game moves put (new commands), polled every ~10 us with the PPE's delay hint. On xsdk a 1 ms
+        /* hw41: or until the game moves put (new commands), polled every ~10 us with the PPE's delay hint (above: a short
+         * poll, then a sleep). On xsdk a 1 ms
          * sleep is ~2 ms (docs/HARDWARE.md, "Sleeps"), and while the walk slept the main thread's render thread polled its
          * label (frame chain: t11 waits for our drain to pass label 128). */
         if (!cellGcm_fifo_more_after_flip()) {
-#if defined(F360_XSDK)
-            if (!idle_sleep) {
+            int moved = 0;
+            {
                 const uint32_t t0 = rh_tb();
-                while (!cellGcm_fifo_put_moved() && rh_tb() - t0 < 49875u) {
+                while (!(moved = cellGcm_fifo_put_moved()) && rh_tb() - t0 < idle_poll) {
                     const uint32_t t1 = rh_tb();
                     /* db16cyc (or 31,31,31): the PPE's delay hint, the core's other thread (the backend's worker) takes
                      * the issue slots; the thread's priority is left as it is. A nop where it means nothing. */
                     while (rh_tb() - t1 < 500u) __asm__ volatile("or 31,31,31");
                 }
-            } else
-#endif
-            usleep(1000);
+            }
+            if (!moved && !idle_spin) usleep(200);
         }
         g_rsx_where[0] = 2u;   /* RW_TICK */
         const uint64_t now = now_ms();
@@ -578,6 +583,9 @@ static void* frame_clock(void* arg)
     extern void rsx_draw_engine_present(void);
     const int capture = j360_capture_start();
     if (capture) fprintf(stderr, "[rehost] draw engine on for RSX_REPLAY_CAPTURE\n");
+    f360_thread_place(F360_HW_RENDER);
+    /* J360_SCHED_SPIN=1: awake all the time, as the console's renderer was until round 11 (with J360_HW_SCHED) */
+    const int spin = getenv("J360_SCHED_SPIN") && *getenv("J360_SCHED_SPIN") == '1';
     for (unsigned tick = 1;; tick++) {
         if (tick % 625 == 0) {   /* ~10 s: J360_VMX_COUNT=1's emulated AltiVec sites that ran (rehost.c) */
             extern int rh_vmx_hits_text(unsigned* at, char* out, size_t size);
@@ -593,7 +601,8 @@ static void* frame_clock(void* arg)
             if (capture) rsx_draw_engine_present();
         }
         cellGcm_rsx_process_fifo();
-        usleep(16000);
+        if (spin) { extern unsigned long long ps3_ms_now(void); const unsigned long long t0 = ps3_ms_now(); while (ps3_ms_now() - t0 < 16) { } }
+        else usleep(16000);
     }
     return NULL;
 }
@@ -830,6 +839,8 @@ int main(int argc, char** argv)
 {
 #if defined(F360_XSDK)
     j360_env_file();
+#else
+    { extern void j360_sched_start(void); j360_sched_start(); }   /* before any other thread: J360_HW_SCHED */
 #endif
     f360_apply_env_defaults();
 #if defined(F360_XSDK)
@@ -949,6 +960,7 @@ int main(int argc, char** argv)
     }
 #endif
     if (time_limit) pthread_create(&th, NULL, watchdog, (void*)(uintptr_t)time_limit);
+    { extern void cellSpurs_pool_test(void); cellSpurs_pool_test(); }   /* J360_POOL_TEST=<laps>: the job pool alone */
 
     /* The main thread: what ppu_run sets up (runtime/ppu/ppu_loader.cpp). */
 #if defined(__linux__)

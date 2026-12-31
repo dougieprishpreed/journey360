@@ -23,3 +23,17 @@ Results go to `work/jobcost/<name>/`. Recordings hold game data: they stay out o
   by this model (a dcbt/dcbzl copy measured slower than memcpy on the console, `spu_dma.h`).
 - The jobs of images 23, 29, 36 and some of 5 differ from their recording with any build (another job wrote the same
   memory while they were recorded); 5, 27 and 41 differ in the last float bits (approximate divides).
+
+## Is it the job's code? (round 11)
+
+When a job hangs or goes wrong on the console only, replay the recorded jobs without costing them, under what differs
+there (`J360_JOB_REPLAY`, console/platform/j360_jobrec.c):
+
+- **Rough estimates.** `J360_XENON_EST=ON tools/xsdk/build_console.sh linux64` cuts QEMU's near-exact fres, frsqrte,
+  vrefp and vrsqrtefp to the Xenon's precision (1/256, 1/32, 1/4096). For the test host only.
+- **An unclean local store.** `SPU_JOB_FILL_LS=rand` (or `float`, or a hex word) fills the 256 KB before each job. The
+  test host's starts as zeros, the console's is what the worker's stack held.
+  `SPU_JOB_FILL_AT=<lo>:<hi>` (hex) fills only that range: halve it to find the bytes a job depends on.
+- **The lift itself.** `SPU_JOB_INTERP=<image>|all` runs the job's own SPU instructions in the interpreter instead of its
+  lifted code. A result that is wrong both ways is not the lift's.
+- **Thread priorities.** `J360_HW_SCHED=<first CPU>` for a whole game run: see notes/HANDOFF.md, round 11.

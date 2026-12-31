@@ -1222,75 +1222,20 @@ size_t rh_platform_patch(uint8_t* code, uint32_t code_va, uint32_t code_size, in
 }
 
 /* ---- hardware threads ---------------------------------------------------------------------------------------- */
-/* 3 cores, 2 hardware threads each. The game's main thread keeps 0; its other PPU threads share 1, as on the PS3's
- * second PPU thread; the renderer (FIFO drain and Vulkan) has 2 to itself; SPU work takes 3 to 5 in turn; the
- * xsdk audio callback is on 4 already (GUIDE.md, Audio); the log flusher and the heartbeat sit on 5. Until this,
- * every thread ran on the main thread's hardware thread 0: the first two hardware runs. */
-/* hw22: SPU work no longer takes 3 to 5 in turn. The sound engine's task keeps its SPU thread busy ~97% of the time
- * (real work: ~54,000 DMAs a second, 77% of a PC core), and hw21's job workers, placed in turn among the SPU threads,
- * shared its hardware thread: a job there waited out the other thread's time slice (images 2 and 8 at 10-12 ms a job,
- * from 0.4-0.6), and the main thread waited for the list's last job. So every SPU thread goes to 5, beside the log
- * flusher and the heartbeat, and the job list workers (F360_HW_JOB) to 3 and 1 in turn, which share their cores
- * with the renderer and the main thread but no hardware thread with anything busy; 4 is the audio output's. */
-/* hw24: 3, 4, 1. hw22's second worker on 1 took the game's threads' turns there (images 2 and 8 at 2.0-2.2 ms a job,
- * from 0.4-0.6 in hw17-hw20); 4 holds only the audio output's mixer and feeder, which wake briefly and outrank a
- * worker (priority -2, below). A third worker takes 1, where it yields to the game's threads. */
-/* hw35: 0, 4, 1. The renderer's walk (2) was the frame's bottleneck in hw34 (busy ~89% of the time in the first level)
- * and shared its core with the backend's thread (3, ~16% busy) and the worker there (~24%). That worker goes to 0, the
- * main thread's: below it in priority, so it takes the hardware thread while the main thread waits, and the main thread
- * waits mostly on these job lists and on the renderer. */
-/* hw56b: a fourth on 5, the SPU threads', at -2 below them (SPURS_JOB_WORKERS=4, f360_defaults.h): it takes the
- * hardware thread while the sound engine sleeps, which hw56's 250 ms reverb impulse leaves it doing more. */
-/* journey360 (round 10): 0, 4, 1, 3, 2, none on 5. Its SPU threads never let a -2 thread run for seconds on end: on the
- * eighth console boot a sand job sat there 10 to 16 s a frame while its 15 siblings took 0.2 s each. 3 holds the
- * chains' walkers, which only queue work now; 2 the renderer, asleep 90% of the time there. */
-static const uint32_t k_job_hw[5] = { 0, 4, 1, 3, 2 };
-/* hw68: the job chain's walker's hardware thread: F360_JC_HW=<n>, else 3; the A/B's mode 2 (ab2) 1, as hw60-hw67 */
-unsigned f360_chain_hw(int ab2)
-{
-    if (ab2) return 1u;
-    static int v = -1;
-    if (v < 0) { const char* e = getenv("F360_JC_HW"); v = (e && *e >= '0' && *e <= '5') ? *e - '0' : 3; }
-    return (unsigned)v;
-}
+/* Which one each role gets, and the job workers' priorities: platform/j360_sched.c (journey360 round 11, shared with the
+ * test host). */
+extern unsigned j360_role_hw(unsigned role);
 void f360_thread_move_hw(unsigned hw) { (void)xsdk_thread_move(hw); }   /* hw68: the walker's A/B turns */
 unsigned f360_thread_place_hw(unsigned role);
 void f360_thread_place(unsigned role) { (void)f360_thread_place_hw(role); }
 /* hw59: the hardware thread chosen, for the job workers' A/B (cellSpurs.c jc_pool_worker) */
 unsigned f360_thread_place_hw(unsigned role)
 {
-    static volatile uint32_t job_next, logged;
-    uint32_t hw;
-    switch (role) {
-    case F360_HW_GUEST:   hw = 1; break;
-    case F360_HW_RENDER:  hw = 2; break;
-    case F360_HW_SPU:     hw = 5; break;
-    case F360_HW_AUDIO:   hw = 4; break;
-    case F360_HW_JOB:     hw = k_job_hw[__atomic_fetch_add(&job_next, 1, __ATOMIC_RELAXED) % 5]; break;
-    /* hw34: the backend's thread (rsx_be_thread.c) beside the renderer's on its core, at the default priority: above
-     * the job worker there (-2). F360_BE_HW=<n> puts it elsewhere. */
-    case F360_HW_BACKEND: { const char* e = getenv("F360_BE_HW");
-                            hw = (e && *e >= '0' && *e <= '5') ? (uint32_t)(*e - '0') : 4u; break; }   /* hw64: 4 (hw62-63's A/B) */
-    case F360_HW_SAMPLER: hw = 0; break;   /* hw36: wakes each ms for a few loads; beside the main thread */
-    /* hw39: the movie decoder on 0, the main thread's (which mostly waits while a movie plays). hw38 put it on 3, whose
-     * core's other thread, the renderer's walk, spent ~24 ms on each new picture's texture: decode 26.8 ms, conversion
-     * 13.4, ~13 pictures a second shown. */
-    case F360_HW_MOVIE:   hw = 0; break;
-    /* hw60: the job chain's walker on 1, below the game's threads there (t10, t11: the render thread's per-frame finish
-     * must not wait out a 20 ms turn) and above the job worker (-2). F360_JC_HW=<n> puts it elsewhere. */
-    /* hw68: on 3, the walk's core's other half (idle since hw64 moved the backend's worker to 4). On 1 the walker sat
-     * below the main thread: a frame's jobs started only once the main thread stopped to wait for them (hw67: game
-     * code ~45% of the main thread, its flag waits ~40-50%, one after the other). */
-    case F360_HW_CHAIN:   hw = f360_chain_hw(0); break;
-    default:              hw = 5; break;
-    }
+    static volatile uint32_t logged;
+    const uint32_t hw = j360_role_hw(role);
     const NTSTATUS st = xsdk_thread_move(hw);
-    /* hw23: the job workers below the default priority. Two threads at one priority on a hardware thread take turns
-     * of 20 ms (xsdk docs/GUIDE.md, Threads), and worker 2 shares 1 with the game's own threads: its render thread
-     * (t11), which does the per-frame "finish" the main thread waits for (hw22: 14-26% of the main thread), woke
-     * into a busy worker's turn. A worker yields to them now; on 3 it shares with nothing. */
-    if (role == F360_HW_JOB) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -2, NULL);
-    if (role == F360_HW_CHAIN) (void)xsdk_thread_set_priority(XSDK_CURRENT_THREAD, -1, NULL);   /* hw60 */
+    /* The job workers' low priority (hw23) is j360_sched.c's; the chains' walkers were at -1 (hw60) until round 11: they
+     * only queue jobs now, under the pool's lock, and must not be starved with it. */
     f360_watch_register("role", role);
     /* the stack's alignment too: GCC keeps vector spills at r1 + 16n (the SPU helpers' VMX forms spill a lot) */
     if (!NT_SUCCESS(st) || role == F360_HW_JOB || __atomic_fetch_add(&logged, 1, __ATOMIC_RELAXED) < 24)
