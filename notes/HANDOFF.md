@@ -4,6 +4,87 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
+## Round 12 (2026-12-31): towards 30 frames a second
+
+**Where it stands, by the cost model (the console takes ~1.4-1.6x model time): each of the title's four CPU parts now fits
+a 33 ms frame. The GPU's part has never been measured there.** None of this has run on a console yet.
+
+| A title frame | Round 11 | Now | On the console, estimated |
+|---|---|---|---|
+| SPU jobs, all of them | 590 model ms | 64 model ms | ~19 ms on five workers |
+| the walker (FIFO, draw engine) | not costed | ~15 model ms live (36 in a replay, which adds its own reading) | ~22 ms |
+| the backend's worker | not costed | 8.9 model ms | ~13 ms |
+| the game's main thread | - | unchanged | ~25 ms (24-48 ms with waits, boot 9's loading) |
+| the GPU | - | - | not known: the next log gives it per pass |
+
+The parts run side by side, so the slowest one sets the pace, if the GPU keeps up.
+
+### What changed
+
+- **Native jobs** (console/native/): 26 of the SPURS jobs a frame spends its time in, written for the Xenon straight on main
+  memory. `J360_NATIVE=0` runs the lifted code, `=2` writes results in the original's form for comparing with recordings,
+  `J360_NATIVE_OFF=<image>,...` leaves some lifted.
+- **Native loops inside lifted jobs** (console/native/j360_native_loops.c, put in by tools/xsdk/job_loops.py by block label):
+  the hot loops of ClothRelax (5) and ClothRender (6). `J360_NATIVE_LOOPS` bits 0-3 switch them.
+- **The guest's vertices as they are:** 11:11:10 packed normals fetched by the GPU (patches 0012 in tools/xsdk/patches and
+  0004 in patches-v4x), so 270 of the title's 320 draws are no longer converted (`J360_NO_CMP32=1`: the old way).
+- **A geometry store** (rsx_geo_store.h): streams and indices that stay the same are kept in GPU memory.
+- **Main-memory streams and textures are read by the worker, in place** (`J360_BE_INPLACE`), not copied by the walker first.
+- **Texture checks** (`J360_TEX_CALM`): a texture that stays still is hashed in full ever less often (2,604 to 439 full hashes per
+  100 title flips).
+
+### Labels wait for what the worker still reads
+
+Presents are queued, so the worker can be well behind what the game has been told, and the game reuses memory once a label
+says the GPU is past it. The first live run with in-place reads showed it: one stream overwritten before it was read, 11
+times. Now `rsx_be_label` queues a label behind the reads it covers and the worker writes it in its turn (Journey releases two
+after every draw, ~640 a frame: waiting at each cost ~65 waits a frame). SET_REFERENCE, NOTIFY and present wait instead
+(`rsx_be_guest_passed`). `J360_GEO_CHECK=1` hashes every such read twice and reports what changed in between.
+
+### The shader pack was out of date
+
+Since round 10 the glow's half-float targets turn into RGBA8 ones (rgb / 4) at the first blend, and the programs that read
+them get a x4. The pack was never made again, so the console would have compiled those itself (glslang and xost), four of them
+at the title. **Make the pack again whenever the renderer's rewrites change.** `J360_REPLAY_SKIPTO`/`J360_REPLAY_STOP` and
+`PS3RECOMP_SPIRV_CACHE` collect a range's programs; run ranges side by side.
+
+### Not a fault of the console's: the striped robe
+
+Replayed gameplay showed the traveller's robe covered in fine stripes. The robe has four attributes at one address, and
+`rsx_vk_stream_host_order`, which turns vertices to a little-endian PC's order, turned those bytes four times: garbage
+texture coordinates. Only the PC does this. `J360_PS_OUT=<program>|<HLSL float4>[;...]` in a replay makes a fragment program
+show a value (`@<n>:<value>` after its n-th line, `+` keeps its alpha test): how it was found.
+
+### Checked before staging (2026-12-31): candidate 71651249, for the tenth boot
+
+- **run190** (PC, test host, the console's memory budget, workers and thread priorities, `J360_NODRAW=1`): title, START and on
+  to flip 2100, where I stopped it. 417,920 stored streams compared, 0 stale; every in-place read checked, 0 changed. It had
+  the round's CPU code, and ran before the robe fix and the new shader pack. It drew nothing.
+- **Pictures:** 8 title and intro frames identical to those from before the renderer's changes, also with the console's ring
+  sizes (`F360_VK_RINGS=2.5,0.5,0.25,1`). Seven later frames up to flip 2400 looked at: right, the robe too.
+- **The shader pack** holds every program flips 0-2449 of the capture ask for, 116 with the older ones; the 10 new ones compile
+  with xost. Areas past the opening are not in any capture: the console compiles those itself, a hitch each.
+- **Native jobs** against the recordings: rounding differences only (ClothRelax's positions within ~0.02).
+- `xenon_vmx_check`: no vector instruction the Xenon lacks.
+- **Xenia, the staged code with the stock display code** (run r12d, 75 s): all self-tests passed, 116 programs in the pack, the
+  logos at 19.3 frames a second, no fault. It gets no further than the logos and the title's load, so it says nothing about
+  the title or its speed.
+- **Not checked, the console decides:** the real frame rate, and all of the GPU's time.
+
+### Left undone at the end of the round
+
+- **The clean-up.** work/ still has this round's pictures, logs and run folders, WSL's /opt/journey360-xsdk has the captures
+  (cap/n1.rpl, 8.9 GB: needed to make the shader pack again), jobrec/, replay/ and runbin-run18*/190.
+- `[hle] unresolved NID 0xFF0A21B7`, 40 times in run190: not looked into.
+
+### Next, in order
+
+1. **The next console log.** Frame rate at the title, the GPU's time per pass, `[jobs]` and the walker's times against the
+   table above.
+2. If the GPU is the limit: the title's passes (render size `F360_RENDER_ROWS`, the glow chain, the shadow maps).
+3. More job time: images 36 (5.1 model ms), 39 (4.7), 34 (3.7), 48 (3.1), 31 (2.9) are the largest after ClothRelax.
+4. The main thread, once its real cost at the title is known.
+
 ## Round 11 (2026-12-30): boot 9's black screen, one job that never ran again
 
 **Boot 9** (C3F8A38C) sat on black after the logos for five minutes. It was a hang, not slowness. Its watch log: at 41 s

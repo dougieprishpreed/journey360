@@ -162,7 +162,9 @@ foreach(_s IN LISTS F360_SPU_IMAGES)
             COMMAND "${Python3_EXECUTABLE}" -I "${F360_ROOT}/tools/xsdk/spu_scalar.py" "${_s}" "${_o}.scalar"
                 --elf "${F360_WORK}/spu_jobs/images/${_n}.elf"
             COMMAND "${Python3_EXECUTABLE}" -I "${F360_ROOT}/tools/spu_lane_rewrite.py" "${_o}.scalar" "${_o}"
-            DEPENDS "${_s}" "${F360_ROOT}/tools/spu_lane_rewrite.py" "${F360_ROOT}/tools/xsdk/spu_scalar.py")
+            COMMAND "${Python3_EXECUTABLE}" -I "${F360_ROOT}/tools/xsdk/job_loops.py" "${_o}"
+            DEPENDS "${_s}" "${F360_ROOT}/tools/spu_lane_rewrite.py" "${F360_ROOT}/tools/xsdk/spu_scalar.py"
+                    "${F360_ROOT}/tools/xsdk/job_loops.py")
         list(APPEND J360_SPU_SCALAR_IMAGES "${_n}")
     else()
         add_custom_command(OUTPUT "${_o}"
@@ -266,7 +268,11 @@ if(F360_PLATFORM STREQUAL "linux64")
 else()
     set(F360_PLATFORM_SOURCES platform/rehost_xsdk.c platform/f360_watch.c rehost/rehost_xsdk.S)
 endif()
-add_executable(f360 platform/j360_spu_tables.c platform/j360_sched.c rehost/rehost_main.c rehost/rehost.c rehost/rehost_glue.c rehost/j360_hle.c rehost/j360_pager.c ${F360_PLATFORM_SOURCES}
+# journey360 (round 12): the jobs written for the Xenon (native/j360_native.h)
+file(GLOB J360_NATIVE_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/native/*.c")
+set_source_files_properties(${J360_NATIVE_SOURCES} PROPERTIES COMPILE_OPTIONS
+    "-O3;-fno-strict-aliasing;-fno-math-errno;-fno-trapping-math;-Wall;-Wno-unused-parameter;-Wno-unknown-pragmas")
+add_executable(f360 platform/j360_spu_tables.c platform/j360_sched.c ${J360_NATIVE_SOURCES} rehost/rehost_main.c rehost/rehost.c rehost/rehost_glue.c rehost/j360_hle.c rehost/j360_pager.c ${F360_PLATFORM_SOURCES}
     ${F360_SCAFFOLD_REUSED} "${F360_HLE_NIDS}" ${F360_SPU_SOURCES})
 target_include_directories(f360 PRIVATE "${F360_WORK}/rehost" rehost)
 if(F360_PLATFORM STREQUAL "linux64")

@@ -11,7 +11,7 @@ O=/opt/journey360-xsdk/replay
 mkdir -p "$O/obj"
 CFLAGS="-O2 -g -std=gnu17 -w -include x86intrin.h -fpermissive -fno-strict-aliasing -fwrapv -DRSX_VK_HEADLESS -DPS3RECOMP_HAVE_SPIRV_TRANSLATION=1 -I $P/include -I $V -I $G/include"
 CXXFLAGS="-O2 -g -std=gnu++17 -w -DRSX_VK_HEADLESS -DPS3RECOMP_HAVE_SPIRV_TRANSLATION=1 -I $P/include -I $V -I $G/include"
-OBJS=""
+OBJS=""; rm -f "$O"/obj/*.o "$O/rsx_replay_vk"   # a failed compile must not link the last one
 for s in "$ROOT/tools/rsx_replay_vk.c" $V/rsx_draw_engine.c $V/rsx_dispatch.c $V/rsx_vertex_compact.c \
 		$V/rsx_texture_layout.c $V/rsx_vp_decompiler.c $V/rsx_fp_decompiler.c $V/rsx_tiling.c \
 		$V/rsx_vulkan_backend.c $V/rsx_be_thread.c $V/rsx_hlsl_xenos.c $V/rsx_vertex_fetch.c ${EXTRA_C:-}; do

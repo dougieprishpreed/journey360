@@ -20,13 +20,15 @@ typedef struct {
     uint64_t pc, n, st[S_N];
     const char* sym;
     int8_t src[6], dst[2], nsrc, ndst;
-    uint8_t lat, why, load, store, branch, wide;    /* branch 1 conditional, 2 indirect, 3 return */
+    uint8_t lat, why, load, store, branch, wide, hint;   /* hint 1: reads ahead, 2: a line cleared (j360_native.h) */    /* branch 1 conditional, 2 indirect, 3 return */
     int insn_id;
 } op_t;
 typedef struct { uint64_t n, cyc, st[S_N]; char* name; } sum_t;
 
 static uint64_t s_mark, s_now, s_ready[R_N], s_jobs, s_job_t0, s_job_n0;
 static uint8_t s_why[R_N];
+/* the thread counted: the one that marks, or with other=1 every other (a replay's worker, tools/rsx_replay_vk.c) */
+static unsigned s_cpu; static int s_other;
 static int s_on, s_img, s_top = 14, s_lines = 14;
 static uint64_t s_ninsn;
 static char s_out[512];
@@ -39,7 +41,11 @@ static struct { uint64_t g, t; } s_sq[SQ];
 static uint64_t s_lhs = 51, s_l2lat = 40, s_memlat = 640;
 /* caches: tags with an age */
 typedef struct { int sets, ways; uint64_t* tag; uint64_t* age; uint64_t clock, miss, hit; } cache_t;
-static cache_t s_l1d, s_l1i, s_l2;
+static cache_t s_l1d, s_l1i, s_l2, s_tlb;   /* s_tlb: 1,024 pages of 4 KB */
+/* lines on their way in after a dcbt: when each is there; one line can follow another every s_gap cycles */
+enum { FQ = 1 << 12 };
+static struct { uint64_t line, t; } s_fill[FQ];
+static uint64_t s_gap = 128, s_lastfill, s_tlblat = 370, s_stmiss = 92;
 static void c_init(cache_t* c, int kb, int ways)
 {
     c->ways = ways; c->sets = kb * 1024 / 128 / ways;
@@ -92,6 +98,7 @@ static void decode(op_t* o, uint32_t w)
     if (op >= 32 && op <= 55) {
         const int upd = op & 1, st = (op >= 36 && op <= 39) || (op >= 44 && op <= 45) || op == 47 || op >= 52, fp = op >= 48;
         if (a) addsrc(o, a);
+        if ((op == 34 || op == 38) && !d && a && !(w & 0xFFFFu)) { o->hint = op == 34 ? 1 : 2; return; }   /* j360_native.h */
         if (st) { o->store = 1; addsrc(o, fp ? FR(d) : d); }
         else { o->load = 1; adddst(o, fp ? FR(d) : d); o->lat = fp ? 7 : 5; o->why = S_LOAD; }
         if (upd && op != 46 && op != 47) adddst(o, a);
@@ -170,8 +177,7 @@ static uint64_t s_btb[1 << 12];
 static inline void stall(op_t* o, int why, uint64_t c) { if (c) { o->st[why] += c; s_img_st[s_img][why] += c; s_now += c; } }
 static void on_exec(unsigned cpu, void* u)
 {
-    (void)cpu;
-    if (!s_on) return;
+    if (!s_on || (cpu == s_cpu) == s_other) return;
     op_t* const o = u;
     /* the branch before, now that where it went is known */
     if (s_prev && s_prev->branch) {
@@ -216,19 +222,31 @@ static void on_mem(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t va, void* 
         if (k == 255) {
             if (s_on) { s_img_cyc[s_img] += s_now - s_job_t0; s_img_ins[s_img] += s_ninsn - s_job_n0; }
             s_on = 0;
-        } else { s_on = 1; s_img = k; s_img_n[k]++; s_jobs++; s_job_t0 = s_now; s_job_n0 = s_ninsn; s_prev = NULL; }
+        } else { s_on = 1; s_img = k; s_img_n[k]++; s_jobs++; s_job_t0 = s_now; s_job_n0 = s_ninsn; s_prev = NULL; s_cpu = cpu; }
         return;
     }
-    if (!s_on) return;
+    if (!s_on || (cpu == s_cpu) == s_other) return;
     const unsigned size = 1u << qemu_plugin_mem_size_shift(info);
     const uint64_t g0 = va >> 3, g1 = (va + size - 1) >> 3, line = va >> 7;
+    if (o->hint == 1) {   /* dcbt: dropped where the page isn't in the TLB, as measured */
+        if (!c_hit(&s_tlb, va >> 12, 0) || c_hit(&s_l1d, line, 0)) return;
+        c_hit(&s_l1d, line, 1);
+        const int in_l2 = c_hit(&s_l2, line, 1);
+        uint64_t t = s_now + (in_l2 ? s_l2lat : s_memlat);
+        if (!in_l2) { if (t < s_lastfill + s_gap) t = s_lastfill + s_gap; s_lastfill = t; }
+        s_fill[line & (FQ - 1)].line = line; s_fill[line & (FQ - 1)].t = t;
+        return;
+    }
+    if (!c_hit(&s_tlb, va >> 12, 1)) stall(o, S_MEM, s_tlblat);
+    if (o->hint == 2) { c_hit(&s_l1d, line, 0); c_hit(&s_l2, line, 1); stall(o, S_MEM, 16); return; }
     if (qemu_plugin_mem_is_store(info)) {
         for (uint64_t g = g0; g <= g1; g++) { s_sq[g & (SQ - 1)].g = g; s_sq[g & (SQ - 1)].t = s_now; }
         c_hit(&s_l1d, line, 0);
-        c_hit(&s_l2, line, 1);
+        if (!c_hit(&s_l2, line, 1)) stall(o, S_MEM, s_stmiss);
         return;
     }
     uint64_t rdy = 0; int why = S_LOAD;
+    if (s_fill[line & (FQ - 1)].line == line && s_fill[line & (FQ - 1)].t > s_now) { rdy = s_fill[line & (FQ - 1)].t; why = S_MEM; }
     for (uint64_t g = g0; g <= g1; g++)
         if (s_sq[g & (SQ - 1)].g == g && s_sq[g & (SQ - 1)].t + s_lhs > s_now) {
             /* the load is held at issue: everything behind it waits too */
@@ -236,7 +254,7 @@ static void on_mem(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t va, void* 
             stall(o, S_LHS, c);
         }
     if (!c_hit(&s_l1d, line, 1)) {
-        if (c_hit(&s_l2, line, 1)) { rdy = s_now + s_l2lat; why = S_L2; }
+        if (c_hit(&s_l2, line, 1)) { if (rdy < s_now + s_l2lat) { rdy = s_now + s_l2lat; why = S_L2; } }
         else { rdy = s_now + s_memlat; why = S_MEM; }
     }
     if (o->ndst) {
@@ -335,10 +353,11 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         else if (!strncmp(argv[i], "l2=", 3)) l2 = atoi(argv[i] + 3);
         else if (!strncmp(argv[i], "top=", 4)) s_top = atoi(argv[i] + 4);
         else if (!strncmp(argv[i], "lines=", 6)) s_lines = atoi(argv[i] + 6);
+        else if (!strncmp(argv[i], "other=", 6)) s_other = atoi(argv[i] + 6);
         else if (!strncmp(argv[i], "lhs=", 4)) s_lhs = strtoull(argv[i] + 4, NULL, 0);
         else if (!strncmp(argv[i], "out=", 4)) snprintf(s_out, sizeof s_out, "%s", argv[i] + 4);
     }
-    c_init(&s_l1d, 32, 4); c_init(&s_l1i, 32, 2); c_init(&s_l2, l2, 8);
+    c_init(&s_l1d, 32, 4); c_init(&s_l1i, 32, 2); c_init(&s_l2, l2, 8); c_init(&s_tlb, 128, 4);
     s_ops = g_hash_table_new(NULL, NULL);
     qemu_plugin_register_vcpu_tb_trans_cb(id, on_tb);
     qemu_plugin_register_atexit_cb(id, on_exit_cb, NULL);

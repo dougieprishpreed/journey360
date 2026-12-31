@@ -1,0 +1,27 @@
+journey360 (2026-12-31): the 11:11:10 signed vertex format (k_10_11_11, D3D HEND3N), as the RSX packs normals:
+without it 270 of 320 draws a frame had their vertices converted on the CPU.
+
+diff -ru a/include/xsdk/shader.h b/include/xsdk/shader.h
+--- a/include/xsdk/shader.h	2026-12-31 10:18:03.145454573 -0500
++++ b/include/xsdk/shader.h	2026-12-31 10:18:03.163187673 -0500
+@@ -57,6 +57,8 @@
+ 	XSDK_VERTEX_SHORT4N,
+ 	XSDK_VERTEX_USHORT4,
+ 	XSDK_VERTEX_SHORT4,
++	// journey360 (2026-12-31): one word, 11, 11 and 10 bits from the lowest up, signed, -1 to 1 (D3D's HEND3N).
++	XSDK_VERTEX_HEND3N,
+ 	XSDK_VERTEX_FORMATS,
+ };
+ 
+diff -ru a/src/shader.c b/src/shader.c
+--- a/src/shader.c	2026-12-31 10:18:03.146656973 -0500
++++ b/src/shader.c	2026-12-31 10:18:03.163338373 -0500
+@@ -192,6 +192,8 @@
+ 	[XSDK_VERTEX_SHORT4N] = { 26, 4, true, true },
+ 	[XSDK_VERTEX_USHORT4] = { 26, 4, false, false },
+ 	[XSDK_VERTEX_SHORT4] = { 26, 4, true, false },
++	// k_10_11_11, its first component the lowest 11 bits.
++	[XSDK_VERTEX_HEND3N] = { 16, 3, true, true },
+ };
+ 
+ static NTSTATUS reject(const char *why)

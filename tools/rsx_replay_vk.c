@@ -48,6 +48,7 @@ int f360_wt_noaccess(void) { return 0; }
 int f360_wt_release(u32 ea, u32 bytes) { (void)ea; (void)bytes; return -1; }   /* journey360: never asked here */
 int f360_wt_recommit(u32 ea) { (void)ea; return -1; }
 void gcm_words_report(unsigned flip) { (void)flip; }
+void vm_write32(uint32_t a, uint32_t v) { (void)a; (void)v; }   /* labels: the capture's reads hold what the guest saw */
 static rsx_backend* s_legacy_backend;
 void rsx_set_backend(rsx_backend* backend) { s_legacy_backend = backend; }
 rsx_backend* rsx_get_backend(void) { return s_legacy_backend; }
@@ -162,6 +163,21 @@ static void apply_read(const u32* a)
     map_put(a[0], a[1], s_content[id].p, s_content[id].size);
 }
 
+/* J360_REPLAY_SKIPTO=<present>: up to there the draws and clears are left out (the registers, programs and transfers
+ * are not), so a replay reaches a late frame in seconds; targets then fill over the frames after it. */
+static u32 s_skipto, s_skip_keep;   /* J360_REPLAY_KEEPSMALL=<width>: draws into targets narrower than that are kept (what is drawn once) */
+static u32 s_skip_clip = 0xFFFFu;
+static int skipped(u32 m)
+{
+    m &= 0x1FFCu;
+    if (s_skip_clip < s_skip_keep) return 0;
+    return m == 0x1808u || m == 0x1810u || m == 0x1814u || m == 0x1818u || m == 0x1824u || m == 0x1D94u;
+}
+#ifdef J360_REPLAY_COST
+/* J360_REPLAY_COST=<first>-<last>: the presents xenon_cost.c costs (image 1), on this thread */
+volatile unsigned char j360_job_mark[256];
+static u32 s_cost_a, s_cost_b;
+#endif
 static char s_out[512];
 static unsigned s_every = 10, s_from, s_presents;
 
@@ -171,6 +187,15 @@ static void after_present(void)
     char dump[600], keep[600];
     snprintf(dump, sizeof dump, "%s/present.ppm", s_out);
     s_presents++;
+#ifdef J360_REPLAY_COST
+    if (s_presents > s_cost_a && s_presents <= s_cost_b + 1u) j360_job_mark[255] = 1;
+#ifdef J360_MEMSTAT
+    { extern int j360_memstat_on; extern void j360_memstat_print(int frames);
+      j360_memstat_on = s_presents >= s_cost_a && s_presents <= s_cost_b;
+      if (s_presents == s_cost_b + 1u) j360_memstat_print((int)(s_cost_b - s_cost_a + 1u)); }
+#endif
+    if (s_presents >= s_cost_a && s_presents <= s_cost_b) j360_job_mark[1] = 1;
+#endif
     { static long stop = -2;   /* J360_REPLAY_STOP=<present>: end there */
       if (stop == -2) { const char* e = getenv("J360_REPLAY_STOP"); stop = e ? atol(e) : 0; }
       if (stop > 0 && s_presents > (u32)stop) { fprintf(stderr, "[replay] stopped at present %u\n", s_presents - 1); exit(0); } }
@@ -232,9 +257,15 @@ int main(int argc, char** argv)
         snprintf(dump, sizeof dump, "%s/present.ppm", s_out);
         setenv("PS3RECOMP_VK_DUMP", dump, 1); }
     setenv("PS3RECOMP_VK_GUEST_PROGRAMS", "1", 0);
+    { const char* e = getenv("J360_REPLAY_SKIPTO"); s_skipto = e ? (u32)atoi(e) : 0u; }
+    { const char* e = getenv("J360_REPLAY_KEEPSMALL"); s_skip_keep = e ? (u32)atoi(e) : 0u; }
+#ifdef J360_REPLAY_COST
+    { const char* e = getenv("J360_REPLAY_COST"); if (e) sscanf(e, "%u-%u", &s_cost_a, &s_cost_b); }
+#endif
     setenv("J360_GPU_COPIES", "1", 0);   /* as console/rehost/f360_defaults.h sets it */
     s_map = (slot_t*)calloc(MAPN, sizeof *s_map);
     rsx_draw_engine_set_guest_memory(reader, NULL);
+    { extern void rsx_draw_engine_static_guest(int on); const char* e = getenv("J360_GEO"); if (!e || *e != '0') rsx_draw_engine_static_guest(1); }
 
     u32 a[8];
     unsigned long long methods = 0;
@@ -261,7 +292,7 @@ int main(int argc, char** argv)
             }
             ready = 1;
             break;
-        case RPL_METHOD: if (ready) { rsx_draw_engine_method(ca[0], ca[1]); methods++; } break;
+        case RPL_METHOD: if ((ca[0] & 0x1FFCu) == 0x200u) s_skip_clip = ca[1] >> 16; if (ready && !(s_presents < s_skipto && skipped(ca[0]))) { rsx_draw_engine_method(ca[0], ca[1]); methods++; } break;
         case RPL_FLUSH: if (ready) rsx_draw_engine_flush(); break;
         case RPL_PRESENT: if (ready) {
             { static long rc = -2;   /* J360_REPLAY_REDCLEAR=<present>: the bound target cleared red before it (a test) */

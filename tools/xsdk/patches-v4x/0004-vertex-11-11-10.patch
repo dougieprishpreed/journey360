@@ -1,0 +1,19 @@
+journey360 (2026-12-31): a vertex attribute format for xsdk XSDK_VERTEX_HEND3N (patches/0012), under a VkFormat value of
+our own, as Vulkan has none.
+
+diff -ru a/src/format.c b/src/format.c
+--- a/src/format.c	2026-12-31 10:18:03.148034673 -0500
++++ b/src/format.c	2026-12-31 10:18:03.163459773 -0500
+@@ -305,7 +305,12 @@
+ // stream's words are swapped 8 in 32 (xsdk:src/gpu_draw.c), so a packed word reads in order. Vulkan's other formats lay
+ // their components out by address, each in the CPU's byte order, so in each word the bytes, or the halves, read in
+ // reverse, and the element picks them back.
++// journey360 (2026-12-31): Vulkan has no signed 11:11:10 (the RSX's packed normals, the Xenos' k_10_11_11): a value of
++// our own, for vertex attributes only. The renderer (rsx_vulkan_backend.c) names the same number.
++#define V4X_VK_FORMAT_B10G11R11_SNORM_PACK32 ((VkFormat)0x3B9C360A)
++
+ static const VertexFormat vertex_formats[] = {
++	{ V4X_VK_FORMAT_B10G11R11_SNORM_PACK32, XSDK_VERTEX_HEND3N, { 0 } },
+ 	{ VK_FORMAT_R32_SFLOAT, XSDK_VERTEX_FLOAT1, { 0 } },
+ 	{ VK_FORMAT_R32G32_SFLOAT, XSDK_VERTEX_FLOAT2, { 0 } },
+ 	{ VK_FORMAT_R32G32B32_SFLOAT, XSDK_VERTEX_FLOAT3, { 0 } },
