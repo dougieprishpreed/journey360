@@ -4,7 +4,75 @@ Guest addresses are EBOOT (NPUA80275) virtual addresses. Diagnostics: `F360_PROB
 handlers by position in console/rehost/rehost_glue.c `rh_probe_hit`). Test host:
 `tools/xsdk/build_console.sh linux64`, then `tools/xsdk/run_rehost.sh <run> <seconds> [ENV=...]`.
 
+## Round 13 (2026-12-31): the tenth boot, and how rounds are tested from now on
+
+**The tenth boot (candidate 71651249) was the first past the black screen.** ~130 s, 894 flips. Logos 17-19 frames a second,
+the title 2.5-2.7, its picture garbled and blurry with a line of changing blue pixels across the middle.
+
+### What its log showed
+
+- **Every SPU job ran lifted: round 12's native jobs were never switched on there.** Their registration in
+  console/rehost/rehost_main.c stood under `#if !defined(F360_XSDK)`, with the test host's job recorder. So 455-467 ms of jobs
+  a frame (five workers together) where the model's ~96 were expected. Round 12's job figures held for the test host only.
+- **The backend's worker spent 59% of its time inside submits, ~230 ms a frame.** The title copied its targets so that draws
+  could sample what they draw into: four 1280x672 copies a frame, each a full-screen draw that threw target, depth and stencil
+  out of eDRAM, and one 640x360 half-float copy that vulkan4xenon makes with the CPU: a wait for the GPU to finish the frame so
+  far, then 1.8 MB read from write-combined memory (21-80 MB/s). How much of the 230 ms that is, the next log says.
+- **One command buffer was refused at the title's first frame** (VkResult -8), and the draws and textures in it were lost:
+  a compressed level larger than the staging ring (1 MB since round 12) went up in bands, and vulkan4xenon refuses a copy into
+  part of a compressed level. Which texture it was, the log doesn't say. That alone may not explain the whole picture.
+
+### What changed
+
+- The native jobs are registered on the console. The log says so (`[rehost] native jobs: 26 programs`), and each `[jobprof]` line
+  gives how many of an image's jobs ran native.
+- **No feedback copies on the Xenos** (`J360_SNAP_ALIAS`, `=0` copies): a draw samples the target's own memory while it draws
+  into eDRAM. vulkan4xenon's patch 0006 makes it resolve a target before a pass that samples it.
+- A compressed level is never sent in bands; one past the staging ring is written straight into its image.
+- For the next log: pictures of what the console draws (`F360_CAPTURE` at flips 690, 900, 1300, 2000, 3000;
+  `F360_SURF_DUMP` at 710 and 1320: BMPs beside the XEX), the renderer's report with GPU time a pass every 100 flips
+  (`J360_VK_STATS_EVERY`), and the profiling vulkan4xenon linked (`V4X_PROFILE=1`: what each submit spends, every 10 s).
+
+### How rounds are tested from now on (forever360's way)
+
+The user, after this boot: 25 minutes for a test run is excessive when the console then does something else than the build
+that seemed to work. One round is one console run. Each round makes the biggest change the last console log supports, and adds the reports the next
+decision needs. Off the console only a short check that new code runs. The 25-minute PC runs are over: the PC accepts what
+vulkan4xenon refuses, has no eDRAM, and its timings say nothing about the 360. A feature counts as on only when the
+console's own log says so. The folder and WSL are cleaned up at the end of each round.
+
+### Checked before staging
+
+Candidate 4d79ff1f, for the eleventh boot.
+
+- **Replay of the title's first frames** with and without feedback copies: the picture is the same (largest difference 1 of 255);
+  the copies, 5 a frame, are gone. The PC shares one memory between the two, so the console has to confirm the order.
+- **Xenia, the staged code with the stock display code** (run r13b): self-tests passed, 26 native jobs registered, logos right in
+  the pictures it wrote itself, nothing refused, on to flip 651 in the title's load, where Xenia has always stopped.
+- `xenon_vmx_check`: no vector instruction the Xenon lacks. The native jobs' largest stack frames fit the workers' 640 KB.
+- **Not checked, the console decides:** the native jobs on real hardware (no run off it gets to them in the console build), the
+  title's picture, the frame rate.
+- If it dies in the title, `J360_NATIVE=0` in a j360_env.txt beside the XEX tells whether the native jobs are the cause;
+  `J360_SNAP_ALIAS=0` brings the copies back.
+
+### Cleaned up (2026-12-31)
+
+work/ is down to what the builds and the next round need. In WSL, /opt/journey360-xsdk went from 14 to 2.7 GB; gone: the long
+capture (cap/n1.rpl, 8.9 GB), the job recordings but title and play, replay results, the Xenia variant, qemu's sources.
+Kept: cap/n1a.rpl (the title's first frames), builds, deps, replay programs. Without n1.rpl the shader pack can only be made
+again from a new capture (work/shaders holds the pack and its sources). The distro's disk file was compacted afterwards
+(`wsl --manage CTR360-XSDK --compact`, distro stopped by itself): 35.8 to 23.5 GB.
+
+### Next, in order
+
+1. The console log and pictures of this build: garbling first, then the GPU's time a pass and the submit's stages.
+2. Textures the game rewrites each frame (1024x1024 and down) are written by the CPU after a wait for the GPU to be done with
+   the last frame's: two images in turn would end that wait.
+
 ## Round 12 (2026-12-31): towards 30 frames a second
+
+**Correction (round 13): on the console the native jobs below were not switched on, so the job figures hold for the test
+host only.**
 
 **Where it stands, by the cost model (the console takes ~1.4-1.6x model time): each of the title's four CPU parts now fits
 a 33 ms frame. The GPU's part has never been measured there.** None of this has run on a console yet.

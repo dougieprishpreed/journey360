@@ -28,6 +28,14 @@ static const struct { uint32_t ea; uint8_t image, group; nj_fn fn; } k_jobs[] = 
 };
 enum { NJ_N = sizeof k_jobs / sizeof k_jobs[0] };
 
+int j360_native_count(void)
+{
+    int n = 0;
+    extern nj_fn j360_native_find(uint32_t ea_bin);
+    for (int i = 0; i < NJ_N; i++) n += j360_native_find(k_jobs[i].ea) != NULL;
+    return n;
+}
+
 nj_fn j360_native_find(uint32_t ea_bin)
 {
     static int s_mode = -1;

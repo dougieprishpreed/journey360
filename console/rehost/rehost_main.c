@@ -923,12 +923,15 @@ int main(int argc, char** argv)
     lv2_init_syscalls();
     rh_install_runtime_hooks();
 
-#if !defined(F360_XSDK)
-    {   /* round 12: the jobs written for the Xenon (native/j360_native.c); the job programs' addresses, all in .rodata */
+    {   /* round 12: the jobs written for the Xenon (native/j360_native.c); the job programs' addresses, all in .rodata.
+         * Round 13: on the console too; the tenth boot ran every job lifted, as this stood under the #if below. */
         extern uint32_t g_spu_job_ro_begin, g_spu_job_ro_end;
         extern int (*(*g_spu_native_find)(uint32_t))(const uint32_t*, uint32_t);
         extern int (*j360_native_find(uint32_t))(const uint32_t*, uint32_t);
-        g_spu_job_ro_begin = 0x57FF00u; g_spu_job_ro_end = 0x5F0000u; g_spu_native_find = j360_native_find; }
+        g_spu_job_ro_begin = 0x57FF00u; g_spu_job_ro_end = 0x5F0000u; g_spu_native_find = j360_native_find;
+        extern int j360_native_count(void);
+        fprintf(stderr, "[rehost] native jobs: %d programs have one written for the Xenon (J360_NATIVE=0: none)\n", j360_native_count()); }
+#if !defined(F360_XSDK)
     {   extern int j360_jobrec_init(void);   /* platform/j360_jobrec.c: J360_JOB_REC, J360_JOB_REPLAY */
         if (j360_jobrec_init()) { fflush(NULL); _exit(0); } }
 #endif

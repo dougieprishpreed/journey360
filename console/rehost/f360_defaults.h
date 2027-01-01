@@ -72,7 +72,14 @@ static const char* const k_f360_env_defaults[][2] = {
      * hw29: four points (each writes ~2 MB to the USB, ~0.5 s): the title, the load and two in the tutorial. */
     /* hw33: off. hw32 stalled ~2 s at flips 800 and 1500 writing them from the renderer's thread, the screens they
      * watched draw right now, and the user's eyes are the check. F360_CAPTURE=<flips> puts them back. */
-    { "F360_CAPTURE", "0" },
+    /* journey360 (round 13): on, until the title and the level are seen right. The tenth boot's picture was garbled and
+     * the PC's was not: these show what the console draws (the title starts at flip ~664). ~2 s a point. */
+    { "F360_CAPTURE", "690,900,1300,2000,3000" },
+    /* rsx_vulkan_backend.c vk_surf_dump: every RGBA8 target of 320 or more across, once in the title, once later. */
+    { "F360_SURF_DUMP", "710,1320" },
+    /* rsx_vulkan_backend.c: the renderer's own report (submissions, passes, GPU time a pass) every 100 flips, not 600:
+     * the tenth boot never reached a second one in the title. */
+    { "J360_VK_STATS_EVERY", "100" },
     /* rsx_draw_engine.c st_present (hw32): each new screen (a pass layout steady for 40 frames, not seen before), up to
      * 16: vulkan4xenon's pass trace armed, the pass lines for three flips, a capture, then one frame's passes at half
      * size (f360_passes.txt, f360_scrNN_pass*.ppm/pgm, ~1-4 MB a screen). hw31: the Village Square black, RoboKing's

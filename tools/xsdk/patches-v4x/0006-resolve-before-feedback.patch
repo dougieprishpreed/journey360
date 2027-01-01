@@ -1,0 +1,42 @@
+diff --git a/src/queue.c b/src/queue.c
+index 67a4b39..1ab6033 100644
+--- a/src/queue.c
++++ b/src/queue.c
+@@ -1290,17 +1290,26 @@ static bool resolve_can_wait(VkCommandBuffer buffer, uint32_t end, const Replay
+ {
+ 	const DescriptorSet *sets[V4X_MAX_DESCRIPTOR_SETS];
+ 	memcpy(sets, replay->sets, sizeof sets);
+-	const uint32_t last = buffer->count - end > RESOLVE_SCAN_COMMANDS ? end + RESOLVE_SCAN_COMMANDS : buffer->count;
++	bool drawn_into = false;
++	uint32_t last = buffer->count - end > RESOLVE_SCAN_COMMANDS ? end + RESOLVE_SCAN_COMMANDS : buffer->count;
+ 	for (uint32_t c = end + 1; c < last; c++) {
+ 		const Command *const command = &buffer->commands[c];
+ 		bool touches = false;
+ 		switch (command->type) {
+ 		case COMMAND_BEGIN_RENDER_PASS:
+-			if (pass_draws_into(command, image, &touches))
+-				return true;
++			// journey360: that pass's own draws may sample the image too, from its memory while they draw into eDRAM
++			// (a feedback copy's use), so the resolve waits only once the whole pass is seen not to.
++			if (pass_draws_into(command, image, &touches)) {
++				drawn_into = true;
++				last = buffer->count - c > 4 * RESOLVE_SCAN_COMMANDS ? c + 4 * RESOLVE_SCAN_COMMANDS : buffer->count;
++			}
+ 			if (touches)
+ 				return false;
+ 			break;
++		case COMMAND_END_RENDER_PASS:
++			if (drawn_into)
++				return true;
++			break;
+ 		case COMMAND_BIND_DESCRIPTOR_SET:
+ 			sets[command->descriptor_set.index] = command->descriptor_set.set;
+ 			break;
+@@ -1311,7 +1320,6 @@ static bool resolve_can_wait(VkCommandBuffer buffer, uint32_t end, const Replay
+ 			if (sets_view(sets, image))
+ 				return false;
+ 			break;
+-		case COMMAND_END_RENDER_PASS:
+ 		case COMMAND_BIND_PIPELINE:
+ 		case COMMAND_BIND_VERTEX_BUFFER:
+ 		case COMMAND_BIND_INDEX_BUFFER:
